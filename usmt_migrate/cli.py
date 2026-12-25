@@ -61,8 +61,10 @@ def _build_from_args(args) -> tuple[migration.MigrationPlan, Optional[usmt_engin
         hardlink = False
     else:
         hardlink = bool(settings.get("hardlink", False))
+    conflict_policy = getattr(args, "conflict_policy", None) or settings.get("conflict_policy", "source")
     options = MigrationOptions(
         profile_mode=args.profile_mode or settings.get("profile_mode", "standard"),
+        conflict_policy=conflict_policy,
         backup=bool(settings.get("backup", True)) and not args.no_backup,
         verify=bool(settings.get("verify", True)) and not args.no_verify,
         deep_verify=bool(settings.get("deep_verify", False)) or bool(args.deep_verify),
@@ -375,6 +377,8 @@ def _add_common(p: argparse.ArgumentParser, with_target: bool = True) -> None:
         p.add_argument("--target", required=True, help="目标域账户，例如 EXAMPLE\\alice")
     p.add_argument("--profile-mode", choices=["standard", "full", "documents"], default=None,
                    help="迁移内容：standard（标准无损）/ full（完整克隆）/ documents（仅个人文件）")
+    p.add_argument("--conflict-policy", choices=["source", "target"], default=None,
+                   help="同名文件冲突策略：source（源覆盖目标同名文件，默认）/ target（保留目标已有同名文件，仅补充缺失）")
     p.add_argument("--work-root", default=None, help=f"工作目录（默认 {DEFAULT_WORK_ROOT}）")
     p.add_argument("--usmt-path", default=None, help="手动指定 USMT 的 amd64 目录或 scanstate.exe")
     p.add_argument("--no-backup", action="store_true", help="不创建回滚备份")

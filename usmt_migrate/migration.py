@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import backup, precheck, usmt_engine, usmt_rules, verify, winutil
+from . import backup, postprocess, precheck, retry_files, risk_scan, usmt_engine, usmt_rules, verify, winutil
 from .errors import (
     BackupError,
     CanceledError,
@@ -74,6 +74,7 @@ class JobResult:
     verify: dict = field(default_factory=dict)
     rollback: dict = field(default_factory=dict)
     logs: dict = field(default_factory=dict)
+    skipped_files: list[str] = field(default_factory=list)  # 漏迁且源存在、目标缺失的逻辑相对路径（可用于补拷）
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -130,6 +131,8 @@ def prepare_plan(
     # 迁移后由 MigrationRunner 为目标配置文件递归授予目标账户完全控制权限。
     if getattr(options, "hardlink", False) and options.backup:
         options = replace(options, backup=False)
+    if getattr(options, "conflict_policy", "source") not in ("source", "target"):
+        options = replace(options, conflict_policy="source")
 
     computer = computer_name or winutil.get_computer_name()
     if source.size_bytes is None and source.profile_path and Path(source.profile_path).is_dir():
@@ -275,6 +278,7 @@ class MigrationRunner:
         self.logs_dir = self.run_dir / "logs"
         self._log_file = self.logs_dir / "app.log"
         self.snapshot: dict[str, verify.FileEntry] = {}
+        self.target_pre_snapshot: dict[str, verify.FileEntry] = {}
         self.rollback_record: dict = {}
         self.hardlink = bool(plan.options.hardlink)
         self._stage_times: dict[str, float] = {}
@@ -502,6 +506,7 @@ class MigrationRunner:
         if self.usmt is None:
             raise UsmtNotFoundError(usmt_engine.install_hint(), code="E2100")
         items = precheck.run_prechecks(self.plan, self.usmt)
+        self.precheck_items = [i.to_dict() for i in items]
         summary = precheck.summarize(items)
         errors = [i for i in items if i.status == "error"]
         if errors:
@@ -532,6 +537,7 @@ class MigrationRunner:
             self.plan.options.profile_mode,
             self.plan.options.extra_excludes,
             legacy_redirect_dirs=legacy_dirs,
+            conflict_policy=getattr(self.plan.options, "conflict_policy", "source"),
         )
         if custom:
             self._log(f"已生成自定义规则：{custom}")
@@ -585,6 +591,47 @@ class MigrationRunner:
             self.snapshot = {}
             snap_bytes = 0
             self._log("未启用迁移后校验，跳过源文件索引")
+        # 目标优先策略：记录迁移前目标文件大小，便于把“保留目标原有同名文件”与校验失败区分
+        if (
+            getattr(self.plan.options, "conflict_policy", "source") == "target"
+            and self.plan.target_profile
+            and Path(self.plan.target_profile).is_dir()
+        ):
+            try:
+                self.target_pre_snapshot = verify.snapshot_profile(
+                    self.plan.target_profile,
+                    self.plan.options.profile_mode,
+                    extra_excludes=self.plan.options.extra_excludes,
+                )
+                self._log(f"已记录迁移前目标文件清单 {len(self.target_pre_snapshot)} 个（用于目标优先策略校验）")
+            except Exception as exc:  # noqa: BLE001
+                self.target_pre_snapshot = {}
+                self._log(f"目标迁移前快照记录失败（不影响迁移）：{exc}", "WARN")
+
+        # 持久化前置检查结果与源文件风险扫描清单（供报告与诊断包使用）
+        try:
+            if not hasattr(self, "precheck_items"):
+                self.precheck_items = []
+            (self.run_dir / "precheck.json").write_text(
+                json.dumps(self.precheck_items, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        try:
+            self.risks_info = risk_scan.scan_profile_risks(
+                self.plan.source.profile_path,
+                self.plan.options.profile_mode,
+                extra_excludes=self.plan.options.extra_excludes,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.risks_info = {}
+            self._log(f"特殊文件风险扫描未完成（不影响迁移）：{exc}", "WARN")
+        try:
+            (self.run_dir / "risk-items.json").write_text(
+                json.dumps(self.risks_info or {}, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
 
         # 写入最终计划
         (self.run_dir / "plan.json").write_text(
@@ -766,6 +813,31 @@ class MigrationRunner:
                     code="E4002",
                 )
             self._log(f"硬链接模式权限校正完成：{msg}")
+        # LoadState 后处理：重写快捷方式内嵌的源路径 + 清理离线目标环境变量中的旧路径/TEMP/TMP
+        self.postprocess_info: dict = {}
+        tgt_prof = self.plan.target_profile or ""
+        if tgt_prof and Path(tgt_prof).is_dir():
+            try:
+                reps = postprocess.build_path_replacements(self.plan.source.profile_path, tgt_prof)
+                lnk_res = postprocess.rewrite_shortcuts_in_tree(tgt_prof, reps)
+                self.postprocess_info["shortcuts"] = lnk_res
+                self._log(
+                    f"快捷方式路径修正：检查 {lnk_res.get('checked', 0)} 个 .lnk，重写 {lnk_res.get('updated', 0)} 个指向源路径的快捷方式"
+                )
+                if lnk_res.get("errors"):
+                    self._log(f"部分快捷方式重写失败（不影响迁移）：{'; '.join(lnk_res['errors'][:3])}", "WARN")
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"快捷方式路径重写未完成（不影响迁移）：{exc}", "WARN")
+            try:
+                env_res = postprocess.fix_environment_values(
+                    tgt_prof, self.plan.source.profile_path,
+                    log=lambda m, lv="INFO": self._log(m, lv),
+                )
+                self.postprocess_info["environment"] = env_res
+                if env_res.get("available") and not env_res.get("unloaded", True):
+                    message += "（注意：目标 NTUSER.DAT 卸载未成功，登录目标账户前请重启计算机）"
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"环境变量修正未完成（不影响迁移）：{exc}", "WARN")
         self._stage_record("load", "warn" if res.returncode == 3 else "done", message, **record)
         self._progress("load", 88, "加载完成")
 
@@ -785,6 +857,8 @@ class MigrationRunner:
             self.snapshot,
             target_root,
             mode=self.plan.options.profile_mode,
+            conflict_policy=getattr(self.plan.options, "conflict_policy", "source"),
+            target_pre_snapshot=self.target_pre_snapshot,
             on_progress=lambda done, total: self._progress("verify", 88 + (done / max(total, 1)) * 6, f"比对文件 {done}/{total}"),
             cancel_event=self.cancel_event,
         )
@@ -794,6 +868,8 @@ class MigrationRunner:
                 self.plan.source.profile_path,
                 target_root,
                 cancel_event=self.cancel_event,
+                conflict_policy=getattr(self.plan.options, "conflict_policy", "source"),
+                target_pre_snapshot=self.target_pre_snapshot,
             )
             file_result["deep"] = deep
             critical_hash = deep.get("mismatch_critical")
@@ -897,6 +973,18 @@ class MigrationRunner:
             result.message = "迁移完成，文件与注册表校验通过"
         result.verify = verify_info
         result.plan = self.plan.to_dict()
+        # 汇总可补拷的漏迁文件（日志跳过路径 + 校验缺失项；只保留源仍存在且目标仍缺失者）
+        try:
+            # 注意：此处 result.json 尚未写入，必须把内存中的 verify_result 直接传入，避免漏掉未写日志的缺失文件
+            cands = retry_files.collect_skipped_candidates(
+                self.run_dir,
+                max_candidates=3000,
+                verify_files_info=(verify_info.get("files") or {}),
+            )
+            result.skipped_files = [c["rel"] for c in cands if c["src_exists"] and not c["exists_on_target"]]
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"漏迁文件清单汇总未完成：{exc}", "WARN")
+            result.skipped_files = list((verify_info.get("files") or {}).get("missing_critical") or [])[:500]
 
         # 清理暂存包（仅在成功且用户明确不保留时）
         if result.status == STATUS_SUCCESS and not self.plan.options.keep_store and self.store_dir.is_dir():
@@ -954,7 +1042,11 @@ class MigrationRunner:
             f"目标账户：{p.target_qualified}（{p.target_profile or '未找到配置文件'}）",
             f"映射参数：{p.mapping_arg}",
             f"迁移模式：{p.options.profile_mode}",
-            "同名文件策略：源文件覆盖目标（MigXmlHelper.SourcePriority）",
+            (
+                "同名文件策略：目标优先，保留目标已有同名文件（MigXmlHelper.DestinationPriority）"
+                if getattr(p.options, "conflict_policy", "source") == "target"
+                else "同名文件策略：源文件覆盖目标（MigXmlHelper.SourcePriority）"
+            ),
             f"回滚备份：{'启用' if p.options.backup else '关闭'}    校验：{'启用' if p.options.verify else '关闭'}    硬链接：{'启用' if self.hardlink else '关闭'}",
             f"开始时间：{result.started_at}    结束时间：{result.finished_at}    耗时：{result.duration:.1f}s",
             f"结果状态：{result.status}（退出码 {result.exit_code}）",
@@ -981,6 +1073,51 @@ class MigrationRunner:
                     lines.extend(f"    - {r}" for r in files["mismatch_regenerated"][:40])
             if reg:
                 lines.append(f"  注册表：{reg.get('summary') or reg.get('message', '')}")
+        # 特殊文件与漏迁清单
+        risks = getattr(self, "risks_info", None) or {}
+        try:
+            if not risks and (self.run_dir / "risk-items.json").is_file():
+                risks = json.loads((self.run_dir / "risk-items.json").read_text(encoding="utf-8"))
+        except Exception:
+            risks = {}
+        if risks:
+            efs = risks.get("efs") or {}
+            cloud = risks.get("cloud") or {}
+            lp = risks.get("long_paths") or {}
+            if efs.get("count") or cloud.get("count") or lp.get("count"):
+                lines.extend(["", "── 特殊文件与路径风险提示 ──"])
+                if efs.get("count"):
+                    lines.append(f"  EFS 加密文件：{efs['count']} 个（密文原样复制时目标账户需导入源 EFS 证书 .pfx 才能打开）：")
+                    for r in (efs.get("files") or efs.get("samples") or [])[:50]:
+                        lines.append(f"    - {r}")
+                    if len(efs.get("files") or []) > 50:
+                        lines.append(f"    …（其余见 risk-items.json，共 {efs['count']} 个）")
+                if cloud.get("count"):
+                    lines.append(f"  云盘“仅在线”占位文件：{cloud['count']} 个（采集可能触发下载或跳过）")
+                if lp.get("count"):
+                    lines.append(f"  超长路径（>{risk_scan.LONG_PATH_WARN_LEN} 字符）：{lp['count']} 个（超过 260 字符 {lp.get('over_260', 0)} 个）")
+                    for s in (lp.get("samples") or [])[:15]:
+                        lines.append(f"    - {s}")
+        if result.skipped_files:
+            lines.extend([
+                "",
+                "── 漏迁 / 跳过文件清单（源仍存在、目标缺失）──",
+                f"  共 {len(result.skipped_files)} 个。可在 GUI 执行迁移结果卡片点击“补拷漏迁文件”，",
+                "  或通过迁移后处理接口 retry_files.retry_missing_files(run_dir) 定向补拷（不覆盖目标已有文件）。",
+            ])
+            for r in result.skipped_files[:150]:
+                lines.append(f"    - {r}")
+            if len(result.skipped_files) > 150:
+                lines.append(f"    …（其余 {len(result.skipped_files) - 150} 个略，可在结果页直接补拷）")
+        pp = getattr(self, "postprocess_info", None) or {}
+        if pp:
+            lines.extend(["", "── 迁移后路径修正（快捷方式与环境变量）──"])
+            lnk = pp.get("shortcuts") or {}
+            env = pp.get("environment") or {}
+            if lnk:
+                lines.append(f"  快捷方式：检查 {lnk.get('checked', 0)} 个，重写目标路径 {lnk.get('updated', 0)} 个")
+            if env:
+                lines.append(f"  环境变量：{env.get('message', '')}")
         if p.options.hardlink:
             lines.extend([
                 "",

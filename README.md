@@ -22,6 +22,12 @@
 | 账户映射 | 同名换域 `/md:<OldDomain>:<NewDomain>`；改名/跨域 `/mu:<OldDomain>\<Old>\<NewDomain>\<New>` |
 | 前置检查 | 管理员权限、USMT 可用性、源/目标类型、目标配置文件是否存在、源/目标会话占用、磁盘空间、路径长度、硬链接条件（同卷必需）与模式提醒等 |
 | 硬链接加速（可选，默认关闭） | 适用于数据量大（如 100 GB+）、磁盘空间紧张且迁移后立即停用并删除源账户的场景：命令加 `/hardlink /nocompress`，暂存包与目标文件几乎不占额外空间；强制关闭回滚备份（界面自动取消勾选并置灰“创建回滚备份”复选框，取消硬链接后恢复原勾选，不会出现“勾选备份却显示未启用”的冲突）、迁移后由工具为目标配置文件递归授予目标账户完全控制权限，并在结果/报告中强制提醒停用源账户；不可回滚 |
+| 同名文件冲突策略（可选） | `source`（默认）源优先覆盖同名文件 / `target` 目标优先保留已有同名文件（DestinationPriority），GUI 下拉与 CLI `--conflict-policy` 同步支持并持久化 |
+| 前置特殊文件与路径风险扫描 | 预检只读扫描源 EFS 加密文件（提醒导出/导入 .pfx 证书）、OneDrive 等“仅在线”占位文件（提醒提前下载）、超长路径（>240 字符清单预警）及 Defender 受控文件夹访问（CFA）状态（只读查询，不改安全设置） |
+| 漏迁文件清单与定向补拷 | 从 ScanState/LoadState 日志错误/告警行提取路径并结合校验缺失清单生成可补拷清单，结果页显示“补拷漏迁文件 (N)”按钮，以原子独占复制只补目标缺失文件、不覆盖目标已有文件（补拷期间禁止回滚/迁移/退出，硬链接任务禁用） |
+| 历史任务清理与脱敏诊断包 | 历史窗口支持清理暂存包（保留回滚点）、删除整个历史记录（含回滚，需确认路径清单）、批量清理 30 天前暂存包，均有 `<work_root>/runs/<直接子目录>` 严格安全校验；支持导出脱敏诊断 zip（替换 SID/域名/账户名/用户目录/计算机名） |
+| 回滚保留 ACL | 回滚备份与还原使用 robocopy `/COPY:DATS` 保留文件 NTFS 安全权限（权限/文件系统不支持时自动降级 `/COPY:DAT` 并记录告警） |
+| 快捷方式与环境变量后处理 | LoadState 后通过 COM `WScript.Shell` 重写 `.lnk` 中指向源配置路径的 TargetPath/WorkingDirectory/Arguments，并把 `HKCU\Environment` 中的源路径替换为 `%USERPROFILE%`、修正 TEMP/TMP 默认路径（离线 NTUSER.DAT 带重试卸载保护）；XML 新增 `HKCU\Environment` 与 `HKCU\Keyboard Layout` 迁移；`.lnk` 因路径重写产生的大小/哈希变化按预期处理不误报 |
 | 空间与耗时估算 | 按迁移规则实际统计“可迁移数据量”（一次遍历同时得出标准 / 完整 / 仅文件三种模式），分项显示暂存包 / 目标展开 / 回滚备份（未勾选备份时明确显示“未启用”且不计入）；耗时按采集 / 加载 / 校验 / 备份分项给出区间 |
 | 实时进度与 ETA | 解析 USMT `totalPercentageCompleted`，显示阶段进度、已用时间与预计剩余时间（进度平滑处理） |
 | 回滚点 | 迁移前备份目标配置文件（robocopy）+ ProfileList 注册表键（JSON 导出）；一键还原 |
@@ -89,12 +95,12 @@ python -m usmt_migrate detect
 
 ## 免安装便携包（解压即用）
 
-构建产物：**`USMTMigrate_v2.4.11_portable.zip`**（约 33 MB，解压约 80 MB）。
+构建产物：**`USMTMigrate_v2.5.0_portable.zip`**（约 33 MB，解压约 80 MB）。
 
-包内结构（解压后目录 `USMTMigrate_v2.4.11\`）：
+包内结构（解压后目录 `USMTMigrate_v2.5.0\`）：
 
 ```
-USMTMigrate_v2.4.11\
+USMTMigrate_v2.5.0\
 ├── USMTMigrate.exe            图形界面（PyInstaller onedir + --uac-admin，双击请求管理员权限）
 ├── usmt-migrate-cli.exe       命令行版（onefile，支持 detect/precheck/plan/run/list/rollback/install-usmt）
 ├── _internal\                 内置 Python 3.13 运行时、tkinter/tcl 与依赖（无需安装 Python）
@@ -179,7 +185,7 @@ USMT 只能把数据加载到**已存在的目标配置文件**，且源/目标�
 | 目标配置文件 | 错误 | 目标账户未在本机登录过 → 阻塞并给出准备步骤 |
 | 目标账户会话 | 错误 | 目标账户已登录 → 阻塞 |
 | 配置文件独立性 | 错误 | 源与目标是同一配置文件目录 |
-| 目标已有数据 | 警告 | 目标配置已有较多数据时提醒：源文件将覆盖目标同名文件（SourcePriority），建议保留回滚备份 |
+| 目标已有数据 | 警告/提示 | 源优先（默认）时提醒源文件将覆盖目标同名文件（SourcePriority）并建议保留回滚备份；目标优先（DestinationPriority）时说明目标已有同名文件将保留 |
 | 工作目录与磁盘 | 错误/警告 | 目录不能位于源/目标配置文件内；按“可迁移数据量”估算暂存包、目标展开与回滚备份（未启用备份时不计入）；空间不足时提示关闭备份或改用空间充足的卷 |
 | 预计耗时 | 信息 | 按可迁移数据量给出粗估耗时区间（实际以运行进度为准） |
 | 运行目录 | 信息 | 本次任务的独立目录，避免覆盖历史 |
@@ -256,7 +262,7 @@ python -m usmt_migrate install-usmt
 ## 测试
 
 ```bat
-:: 单元测试（标准库 unittest，96 项；无需 tkinter）
+:: 单元测试（标准库 unittest，119 项；无需 tkinter）
 python -m unittest discover -s tests -p "test_*.py" -v
 
 :: 图形界面冒烟测试（需带 tkinter 的 Python，断言数随本机账户数量变化）
@@ -288,6 +294,8 @@ py -3 tests\gui_smoke.py
 | v2.4.9 恢复可选硬链接模式（面向 100GB+ 大数据量与停用源账户场景） | 需求：真实设备数据可能超过 100 GB，非硬链接模式需要约 2 倍空间不可行；用户流程为迁移后立即关机/改用域账户登录并停用源账户。实现：① UI/CLI/配置恢复 `hardlink` 为显式可选（默认 false），`prepare_plan` 保留 hardlink 但强制 `backup=False`（硬链接下无回滚、备份占空间）；② 前置检查跨卷硬链接改为 error 阻塞（不再静默降级），同卷给出“停用并删除源账户、不备份、不可回滚”警告；③ LoadState 成功后 `winutil.grant_profile_full_control` 用 icacls 为目标配置文件树递归授予目标账户完整控制（修复硬链接继承源账户 ACL 导致目标账户黑屏/打不开文件的问题）；④ 硬链接成功结果强制为警告状态，界面确认框/报告/日志均提示“立即用目标账户登录、停用并删除源账户、勿再用源账户登录”；⑤ 回滚依旧对硬链接任务强制阻止。单测 92 项（新增硬链接计划/跨卷阻塞/停用源账户提示/ACL 输入校验，改写配置与 CLI 预期）+ GUI 冒烟 17 项通过；重新打包 v2.4.9 |
 | v2.4.10 修复已知文件夹重定向导致的校验误报（并补全重定向目录校验/统计） | 实机现象：Administrator → EXAMPLE\\zhangsan（5.3 GB / 20795 文件，硬链接模式）迁移与 ACL 校正成功，仅校验报 `Desktop/业务招待费申请.pdf` 缺失。根因：源账户已知文件夹被重定向（日志 `Known folder CSIDL_DESKTOP: E:////桌面, default location: No`、`CSIDL_PERSONAL: D:////Users////Administrator////Documents`）；USMT 按 `%CSIDL_DESKTOP%`/`%CSIDL_PERSONAL%` 迁移了 E:////桌面 与 D:////...////Documents（LoadState New target 46 个桌面文件落到目标默认 Desktop），但工具快照只扫描 `C:////Users////Administrator` 目录树：把旧默认目录 `C:////Users////Administrator////Desktop` 的遗留 PDF 当作应迁移文件判缺失，同时 E:/D: 重定向目录内容未纳入可迁移量统计与校验。修复：`winutil.read_shell_folders` 离线加载 NTUSER.DAT 读取 `User Shell Folders`；`usmt_rules.redirected_known_folders` 识别重定向；快照/可迁移量统计遍历重定向实际目录并映射逻辑路径，同时保留原默认目录遗留文件；`build_custom_xml(legacy_redirect_dirs=...)` 额外加入 `%CSIDL_PROFILE%\\<Desktop|Documents>\\*` include+merge 规则；`verify_files`/`verify_files_deep` 按源/目标各自已知文件夹解析物理路径；`migration._prepare` 记录重定向映射日志。单测 96 项（新增重定向规则、快照/校验/统计、目标侧重定向 4 项）+ GUI 冒烟通过；重新打包 v2.4.10 |
 | v2.4.11 修复“创建回滚备份”勾选与硬链接显示冲突 | 根因：勾选“硬链接加速”时后端强制 `backup=False`（硬链接共享文件对象、不可回滚），但界面“创建回滚备份”复选框仍保持勾选且可点击，导致下方估算显示“回滚备份未启用”，与勾选状态矛盾。修复：① 勾选硬链接时自动取消并置灰“创建回滚备份”（标签注明硬链接模式不可用），并记住原勾选，取消硬链接后自动恢复；② 硬链接开启时若用户主动勾选回滚备份，则反向取消硬链接，二者始终互斥；③ 空间/耗时估算文本在硬链接下明确显示“回滚备份未启用（硬链接模式）”；④ 持久化设置保留用户原备份偏好；⑤ 底层 `prepare_plan` 继续强制 `backup=False` 兜底。 |
+| v2.4.12 P0/P1 可靠性加固（不含大文件哈希/注册表值级校验增强） | ① 回滚 robocopy 改 `/COPY:DATS` 保留文件 ACL（失败自动降级并告警）；② 预检新增 EFS 加密文件（提醒证书导入）、OneDrive 占位文件（提示预下载）、超长路径（>240 字符）与 Defender CFA 只读状态检查，完整 EFS 清单写入报告；③ 日志提取跳过文件路径 + 校验缺失汇总为漏迁清单，结果卡片新增“补拷漏迁文件”按钮（robocopy 只补目标缺失、不覆盖已有，兼容重定向路径）；④ 历史窗口新增清理暂存包/删除整记录/清理 30 天前暂存包（严格限制 `<work_root>/runs/` 直接子目录）与脱敏诊断包导出；⑤ 同名冲突策略支持源优先/目标优先（GUI/CLI/settings 持久化，校验联动防误报）；⑥ XML 增加 `HKCU\Environment` 与 `HKCU\Keyboard Layout` 迁移，LoadState 后 COM 重写 `.lnk` 目标路径并离线修正目标环境变量（TEMP/TMP 与源绝对路径替换为 `%USERPROFILE%`，带句柄关闭与多次卸载重试）。测试：单测 119 项 + GUI 冒烟 33 项断言全部通过；两种冲突策略与新增注册表规则均经本机 USMT `/genconfig` 实测解析通过。**审核后加固**：① 目标优先策略与深度哈希校验统一保留目标原有文件判定，同大小保留文件不再误判校验失败；② 快捷方式/环境变量路径替换限定路径分隔边界，不误改 `user.old`/`user.域` 同级目录；③ 首轮漏迁清单直接读取内存校验缺失结果，不再依赖未落盘的 `result.json`；④ 补拷改为 `O_EXCL` 原子独占创建（失败清理残缺文件、竞态同名绝不覆盖），并补全补拷与回滚/新迁移/窗口关闭互斥。 |
+| v2.5.0 开源脱敏发布版 | 在 v2.4.12 功能基线（同名冲突策略、EFS/OneDrive/超长路径/CFA 预检、漏迁补拷、历史清理与脱敏诊断包、回滚 ACL 保留、快捷方式与环境变量后处理）之上统一版本号为 `2.5.0`，并完成公开仓库脱敏（域示例统一为 `EXAMPLE`、去除公司名与内部账户/URL 标识、`APP_URLID` 与可执行文件 `CompanyName` 改为中性值）。单元测试全部通过。 |
 
 ## 目录结构
 
@@ -321,7 +329,7 @@ README.md
 
 - USMT 不迁移 Microsoft Store 应用设置、开始菜单固定布局（可另用 `Export-StartLayout` / `Import-StartLayout`）、本地打印机/硬件驱动与应用二进制本体；同机场景程序本体无需迁移。
 - `UsrClass.dat*`、`WebCache`、被占用的浏览器/应用缓存可能无法复制，标准模式已排除并在校验时忽略。
-- 目标账户已有同名文件时按 **源文件覆盖目标**（`<merge script="MigXmlHelper.SourcePriority()">`）处理：源文件覆盖目标同名文件（包括目标侧更新时间更晚的同名文件）；不会产生 USMT 默认行为下的 `name (1).ext` 重命名文件，校验按原路径比对。已排除的临时/缓存文件不参与覆盖。启用回滚备份可还原迁移前目标配置（含被覆盖的同名文件）。
+- 同名文件冲突策略可选（`conflict_policy`，默认 `source` 源优先）：源优先时 `<merge script="MigXmlHelper.SourcePriority()">` 源文件覆盖目标同名文件；切换为 `target`（GUI 下拉或 CLI `--conflict-policy target`）时使用 `MigXmlHelper.DestinationPriority()` 保留目标已有同名文件、仅补充缺失文件。均不会产生 USMT 默认的 `name (1).ext` 重命名文件；目标优先策略下校验依据迁移前目标文件快照把“保留目标原有版本”识别为预期行为。启用回滚备份可还原迁移前目标配置。
 - `MigApp.xml` 对部分应用会产生 “Registry location ... invalid in the current context” 警告，属 USMT 正常噪声，不影响结果。
 - `Downloads` 使用 `%CSIDL_PROFILE%\Downloads` 默认路径；若该文件夹被重定向到其他位置，需通过 `--exclude`/自定义规则另行处理。
 - 暂存包、目标展开与回滚备份合计通常为可迁移数据体积的 1.5–2 倍（未启用备份时不含备份空间）。数据量大且磁盘空间紧张时请启用硬链接加速（见下文“硬链接模式说明”），普通模式按压缩暂存包预留足够磁盘空间。

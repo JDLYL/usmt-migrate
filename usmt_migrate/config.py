@@ -21,6 +21,7 @@ DEFAULT_SETTINGS: dict = {
     "source_sid": "",
     "target": "",
     "profile_mode": "standard",
+    "conflict_policy": "source",
     "backup": True,
     "verify": True,
     "deep_verify": False,
@@ -67,6 +68,8 @@ def load_settings(path: str | os.PathLike | None = None) -> dict:
         pass
     if settings.get("profile_mode") not in ("standard", "full", "documents"):
         settings["profile_mode"] = "standard"
+    if settings.get("conflict_policy") not in ("source", "target"):
+        settings["conflict_policy"] = "source"
     if not settings.get("work_root"):
         settings["work_root"] = DEFAULT_WORK_ROOT
     return settings

@@ -1014,6 +1014,8 @@ class LogSummary:
     win32_errors: list[int] = field(default_factory=list)
     # 仅 ERROR SUMMARY 段落内出现的 Windows 错误码（优先于全文的无关早期错误）
     summary_win32_errors: list[int] = field(default_factory=list)
+    # 日志 Error/Warning/失败行中提取出的 Windows 文件路径（候选漏迁文件，由调用方按目录范围过滤）
+    skipped_files: list[str] = field(default_factory=list)
 
 
 _LOG_LINE_RE = re.compile(
@@ -1031,6 +1033,53 @@ _BENIGN_LOG_PATTERNS = (
 _WIN32_ERROR_RE = re.compile(r"(?:Windows|Win32)\s+error\s+(\d+)", re.I)
 _BENIGN_ERROR_SUMMARY_RE = re.compile(r"^(?:no\s+errors?|none|ok|无错误|0\s+errors?)\b", re.I)
 _USMT_ERROR_CODE_LINE_RE = re.compile(r"^\*\s*USMT\s+error\s+code\s+\d+", re.I)
+
+# 日志错误/告警行中出现的 Windows 绝对路径（引号内完整提取，裸路径按无空格分词提取，存在性由调用方校验）
+_QUOTED_WIN_PATH_RE = re.compile(r'"([A-Za-z]:\\[^"\r\n]+)"|\'([A-Za-z]:\\[^\'\r\n]+)\'')
+_BARE_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s<>\"'|?*;]+")
+_ERR_LINE_HINT_RE = re.compile(
+    r"(?:\bError\b|\bWarning\b|windows\s+error|win32\s+error|\bfailed\b|\bunable\s+to\b|\bcannot\b|access\s+is\s+denied|0x80[0-9a-f]{5})",
+    re.I,
+)
+_ERR_PATH_EXCLUDE_SUBSTR = (
+    "adding domain account",
+    "cannot find the user profile",
+    "skipping unmapped",
+)
+
+
+def extract_error_file_paths(text: str, max_paths: int = 3000) -> list[str]:
+    """从 USMT 日志错误/告警相关行提取候选文件绝对路径（去重，保序，不做存在性判断）。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in (text or "").splitlines():
+        if not raw or not _ERR_LINE_HINT_RE.search(raw):
+            continue
+        low = raw.lower()
+        if any(sub in low for sub in _ERR_PATH_EXCLUDE_SUBSTR):
+            continue
+        candidates: list[str] = []
+        for m in _QUOTED_WIN_PATH_RE.finditer(raw):
+            candidates.append(m.group(1) or m.group(2) or "")
+        # 去掉引号内路径后再匹配裸路径，避免重复或从引号内部截断
+        stripped = _QUOTED_WIN_PATH_RE.sub(" ", raw)
+        for m in _BARE_WIN_PATH_RE.finditer(stripped):
+            candidates.append(m.group(0))
+        for p in candidates:
+            cleaned = (p or "").strip().rstrip(".,;:)]}").strip()
+            if len(cleaned) <= 4:
+                continue
+            # 过滤掉明显的 URL / 注册表路径误判
+            if "\\\\" in cleaned[:2]:
+                continue
+            key = cleaned.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(cleaned)
+            if len(found) >= max_paths:
+                return found
+    return found
 
 
 def _is_box_border(text: str) -> bool:
@@ -1160,6 +1209,7 @@ def analyze_log(log_path: str | Path, limit: int = 30) -> LogSummary:
         elif len(summary.summary_lines) < 12 and re.search(r"(total|migrated|gathered|processed)", message.lower()):
             if re.search(r"\d", message):
                 summary.summary_lines.append(message[:300])
+    summary.skipped_files = extract_error_file_paths(text)
     return summary
 
 

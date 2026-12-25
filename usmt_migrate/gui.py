@@ -13,7 +13,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
-from . import APP_NAME, APP_VERSION, backup, config, installer, migration, precheck, usmt_engine, verify, winutil
+from . import APP_NAME, APP_VERSION, backup, config, installer, maintenance, migration, precheck, retry_files, usmt_engine, verify, winutil
 from .errors import MigrateError
 from .models import (
     AccountInfo,
@@ -402,6 +402,7 @@ class MigrateApp(tk.Tk):
         self.var_scenario = tk.StringVar(value=SCENARIO_LOCAL_TO_DOMAIN)
         self.var_target = tk.StringVar(value="")
         self.var_mode = tk.StringVar(value="standard")
+        self.var_conflict_policy = tk.StringVar(value="source")
         self.var_backup = tk.BooleanVar(value=True)
         self._backup_before_hardlink = True  # 硬链接临时关闭备份前的勾选状态（取消硬链接时恢复）
         self.var_verify = tk.BooleanVar(value=True)
@@ -861,6 +862,23 @@ class MigrateApp(tk.Tk):
             if var is self.var_backup:
                 self.cb_backup = cb
         self._sync_backup_checkbox()
+
+        conflict_row = tk.Frame(opt, bg=C["card"])
+        conflict_row.pack(fill="x", padx=self.px(16), pady=(0, self.px(8)))
+        tk.Label(
+            conflict_row, text="同名文件冲突策略：", font=self.theme.fonts["body"], fg=C["text"], bg=C["card"],
+        ).pack(side="left")
+        self._conflict_labels = {
+            "source": "源优先：源文件覆盖目标同名文件（SourcePriority）",
+            "target": "目标优先：保留目标已有同名文件，仅补充缺失（DestinationPriority）",
+        }
+        self.var_conflict_label = tk.StringVar(value=self._conflict_labels["source"])
+        self.cmb_conflict = ttk.Combobox(
+            conflict_row, textvariable=self.var_conflict_label, state="readonly",
+            values=list(self._conflict_labels.values()), width=54,
+        )
+        self.cmb_conflict.pack(side="left", padx=(self.px(6), 0))
+        self.cmb_conflict.bind("<<ComboboxSelected>>", self._on_conflict_selected)
         self.lbl_option_hint = tk.Label(
             opt, text="提示：迁移后需注销并重新登录目标账户，壁纸、字体、输入法等部分系统设置才会完全生效。"
                       "勾选“硬链接加速”仅适用于迁移后立即停用并删除源账户的场景：源/目标共享文件对象，"
@@ -892,6 +910,24 @@ class MigrateApp(tk.Tk):
             card.set_selected(m == mode)
         self._update_mode_sizes_label()
         self._on_option_changed()
+
+    def _on_conflict_selected(self, _event=None) -> None:
+        chosen = self.var_conflict_label.get()
+        for k, label in getattr(self, "_conflict_labels", {}).items():
+            if label == chosen:
+                self.var_conflict_policy.set(k)
+                break
+        self._on_option_changed()
+
+    def _set_conflict_policy(self, value: str) -> None:
+        v = value if value in ("source", "target") else "source"
+        self.var_conflict_policy.set(v)
+        labels = getattr(self, "_conflict_labels", None)
+        if labels is None:
+            return
+        self.var_conflict_label.set(labels.get(v, labels["source"]))
+        if hasattr(self, "cmb_conflict"):
+            self.cmb_conflict.set(self.var_conflict_label.get())
 
     def _on_option_changed(self, source_var=None) -> None:
         if self._initializing:
@@ -1103,6 +1139,10 @@ class MigrateApp(tk.Tk):
         self.btn_open_rundir.pack(side="left", padx=(self.px(6), 0))
         self.btn_rollback_result = ttk.Button(rbtns, text="回滚本次迁移", style="Danger.TButton", command=self._rollback_last_result)
         self.btn_rollback_result.pack(side="left", padx=(self.px(6), 0))
+        self.btn_retry_failed = ttk.Button(rbtns, text="补拷漏迁文件", style="Small.TButton", command=self._retry_failed_clicked)
+        self.btn_retry_failed.pack(side="left", padx=(self.px(6), 0))
+        self.btn_retry_failed.pack_forget()
+        self._retrying = False
 
         # 日志卡片
         log_card = tk.Frame(body, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -1134,6 +1174,7 @@ class MigrateApp(tk.Tk):
         self._set_scenario(self.settings.get("scenario", SCENARIO_LOCAL_TO_DOMAIN), initial=True)
         self.var_target.set(self.settings.get("target", "") or "")
         self._set_mode(self.settings.get("profile_mode", "standard"))
+        self._set_conflict_policy(self.settings.get("conflict_policy", "source"))
         self.var_backup.set(bool(self.settings.get("backup", True)))
         self.var_verify.set(bool(self.settings.get("verify", True)))
         self.var_deep.set(bool(self.settings.get("deep_verify", False)))
@@ -1436,6 +1477,7 @@ class MigrateApp(tk.Tk):
         hardlink = bool(self.var_hardlink.get())
         return MigrationOptions(
             profile_mode=self.var_mode.get(),
+            conflict_policy=self.var_conflict_policy.get() if self.var_conflict_policy.get() in ("source", "target") else "source",
             backup=bool(self.var_backup.get()) and not hardlink,
             verify=bool(self.var_verify.get()),
             deep_verify=bool(self.var_deep.get()),
@@ -1610,8 +1652,12 @@ class MigrateApp(tk.Tk):
                 self.lbl_check_summary.configure(text="前置检查：全部通过，可以开始迁移", fg=C["success"])
 
     # -- 步骤与底部按钮 ---------------------------------------------------
+    def _history_maint_busy(self) -> bool:
+        hd = self.history_dialog
+        return bool(hd is not None and hd.winfo_exists() and getattr(hd, "_busy", False))
+
     def _go_step(self, idx: int, force: bool = False) -> None:
-        if self.running and not force:
+        if (self.running or self._retrying) and not force:
             return
         if idx < 0 or idx >= len(self.pages):
             return
@@ -1645,17 +1691,25 @@ class MigrateApp(tk.Tk):
             self.btn_back.pack(side="left")
             if not self.running:
                 self.btn_exit.pack(side="left", padx=(self.px(6), 0))
+                self.btn_exit.configure(state="disabled" if self._retrying else "normal")
             self.btn_next.pack(side="right")
-            self.btn_back.configure(state="disabled" if self.step == 0 or self.running else "normal")
+            self.btn_back.configure(state="disabled" if (self.step == 0 or self.running or self._retrying) else "normal")
         else:
             self.btn_back.pack(side="left")
-            self.btn_back.configure(state="disabled" if self.running else "normal")
+            self.btn_back.configure(state="disabled" if (self.running or self._retrying) else "normal")
             if self.running:
                 self.btn_cancel.pack(side="right")
             else:
                 self.btn_exit.pack(side="left", padx=(self.px(6), 0))
+                self.btn_exit.configure(state="disabled" if self._retrying else "normal")
                 self.btn_start.pack(side="right")
-                can = bool(self.check_summary.get("can_run")) and not self._checking and not self._precheck_stale
+                can = (
+                    bool(self.check_summary.get("can_run"))
+                    and not self._checking
+                    and not self._precheck_stale
+                    and not self._retrying
+                    and not self._history_maint_busy()
+                )
                 self.btn_start.configure(state="normal" if can else "disabled")
         # 状态文字
         if self.running:
@@ -1707,6 +1761,9 @@ class MigrateApp(tk.Tk):
     def _on_start_clicked(self) -> None:
         if self.running:
             return
+        if self._retrying or self._history_maint_busy():
+            messagebox.showwarning("补拷/清理进行中", "补拷漏迁文件或历史清理正在进行，请等待完成后再开始迁移。", parent=self)
+            return
         if self._rolling_back:
             messagebox.showwarning("正在回滚", "正在执行回滚，请等待完成后再开始迁移。", parent=self)
             return
@@ -1722,7 +1779,7 @@ class MigrateApp(tk.Tk):
         self._start_migration()
 
     def _start_migration(self) -> None:
-        if self.running or self._rolling_back or not self.plan_obj:
+        if self.running or self._rolling_back or self._retrying or self._history_maint_busy() or not self.plan_obj:
             return
         # 最终确认：迁移会覆盖目标同名文件，避免误点直接开始
         plan = self.plan_obj
@@ -1733,7 +1790,7 @@ class MigrateApp(tk.Tk):
             f"源账户：{plan.source.qualified}\n"
             f"目标账户：{plan.target_qualified}\n"
             f"迁移模式：{mode_label}\n"
-            f"同名文件：源文件覆盖目标（SourcePriority）\n"
+            f"同名文件：{'保留目标已有同名文件（DestinationPriority）' if getattr(plan.options, 'conflict_policy', 'source') == 'target' else '源文件覆盖目标（SourcePriority）'}\n"
             f"回滚备份：{'启用' if plan.options.backup else '关闭'}\n"
             + (
                 "\n【硬链接模式】源/目标账户共享文件对象：不创建回滚备份、不支持回滚；\n"
@@ -1926,9 +1983,90 @@ class MigrateApp(tk.Tk):
             rb_ok = (Path(result.run_dir) / "rollback" / "rollback.json").is_file()
         self.btn_rollback_result.configure(state="normal" if rb_ok else "disabled", text="回滚本次迁移")
         self.btn_rollback_result.pack(side="left", padx=(self.px(6), 0)) if rb_ok else self.btn_rollback_result.pack_forget()
+        self.btn_retry_failed.pack_forget()
+        skipped = list(getattr(result, "skipped_files", None) or [])
+        is_hl = bool(((result.plan or {}).get("options") or {}).get("hardlink"))
+        if skipped and result.run_dir and not is_hl:
+            metrics.append(f"漏迁/跳过文件：{len(skipped)} 个源仍存在但目标缺失（可点击“补拷漏迁文件”定向补拷，不覆盖目标已有文件）")
+            self.lbl_result_metrics.configure(text="\n".join(metrics))
+            self.btn_retry_failed.configure(state="normal", text=f"补拷漏迁文件 ({len(skipped)})")
+            self.btn_retry_failed.pack(side="left", padx=(self.px(6), 0))
         self.result_card.grid(row=5, column=0, sticky="ew", padx=self.px(26), pady=(0, self.px(10)))
 
     # -- 结果操作 ---------------------------------------------------------
+    def _retry_failed_clicked(self) -> None:
+        if not self.result or not self.result.run_dir:
+            return
+        if self.running or getattr(self, "_rolling_back", False) or self._retrying or self._history_maint_busy():
+            messagebox.showwarning("任务进行中", "迁移、回滚、补拷或清理正在进行，请稍候再试。", parent=self)
+            return
+        if not messagebox.askyesno(
+            "补拷漏迁文件",
+            "将把源账户仍存在、且目标账户当前仍缺失的文件补拷到目标配置文件。\n\n"
+            "安全说明：\n"
+            "· 采用原子独占创建，即使扫描后目标新出现同名文件也不会覆盖；\n"
+            "· 补拷期间暂不可执行回滚、开始新迁移或退出程序，建议先注销目标账户。\n\n"
+            "是否开始补拷？",
+            parent=self, icon="question", default=messagebox.YES,
+        ):
+            return
+        run_dir = self.result.run_dir
+        self._retrying = True
+        self.btn_retry_failed.configure(state="disabled", text="正在补拷…")
+        # 补拷与回滚 /MIR 严禁并发写同一目标配置文件
+        self.btn_rollback_result.configure(state="disabled")
+        self._update_footer()
+        self.var_footer.set("正在补拷漏迁文件，请勿回滚、开始新迁移或退出程序…")
+        self._append_log("INFO", "开始二次补拷漏迁文件（原子独占创建，不覆盖目标已有文件）…")
+
+        def log_cb(msg, level="INFO"):
+            lvl = level if level in ("INFO", "WARN", "ERROR", "SUCCESS") else "INFO"
+            self.queue.put(("runner", ("log", {"level": lvl, "message": str(msg)})))
+
+        def work():
+            try:
+                res = retry_files.retry_missing_files(run_dir, log=log_cb)
+                remaining = retry_files.missing_retryable_count(run_dir)
+                self.queue.put(("retry_done", {"ok": True, "result": res, "remaining": remaining}))
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put(("retry_done", {"ok": False, "error": str(exc), "remaining": len(getattr(self.result, "skipped_files", []) or [])}))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_retry_done(self, data: dict) -> None:
+        self._retrying = False
+        remaining = int(data.get("remaining") or 0)
+        # 恢复回滚按钮可用性（已成功回滚时不恢复）
+        run_dir_str = self.result.run_dir if self.result else ""
+        rb_dir = Path(run_dir_str) / "rollback" if run_dir_str else None
+        can_rb = bool(
+            rb_dir is not None
+            and (rb_dir / "rollback.json").is_file()
+            and not (rb_dir.parent / "rollback-result.json").is_file()
+        )
+        self.btn_rollback_result.configure(state="normal" if can_rb else "disabled", text="回滚本次迁移")
+        if can_rb:
+            self.btn_rollback_result.pack(side="left", padx=(self.px(6), 0))
+        else:
+            self.btn_rollback_result.pack_forget()
+        if data.get("ok"):
+            msg = (data.get("result") or {}).get("message", "补拷完成")
+            self._append_log("WARN" if remaining else "SUCCESS", f"补拷结果：{msg}；剩余可补拷 {remaining} 个")
+            if remaining > 0:
+                self.btn_retry_failed.configure(state="normal", text=f"再次补拷 ({remaining})")
+                self.btn_retry_failed.pack(side="left", padx=(self.px(6), 0))
+                messagebox.showinfo("补拷完成", msg + "\n\n提示：源文件若已不存在或仍被占用，剩余文件需手工处理。", parent=self)
+            else:
+                self.btn_retry_failed.pack_forget()
+                messagebox.showinfo("补拷完成", msg, parent=self)
+        else:
+            err = data.get("error", "未知错误")
+            self._append_log("ERROR", f"补拷失败：{err}")
+            self.btn_retry_failed.configure(state="normal", text=f"重试补拷 ({remaining})")
+            self.btn_retry_failed.pack(side="left", padx=(self.px(6), 0))
+            messagebox.showerror("补拷失败", err, parent=self)
+        self._update_footer()
+
     def _open_report(self) -> None:
         if self.result and self.result.run_dir:
             p = Path(self.result.run_dir) / "report.txt"
@@ -1961,8 +2099,8 @@ class MigrateApp(tk.Tk):
             messagebox.showwarning("无法打开", f"无法创建工作目录：{root}\n{exc}", parent=self)
 
     def _rollback_last_result(self) -> None:
-        if self.running or self._rolling_back:
-            messagebox.showwarning("任务进行中", "迁移或回滚正在执行，请等待完成后再试。", parent=self)
+        if self.running or self._rolling_back or self._retrying or self._history_maint_busy():
+            messagebox.showwarning("任务进行中", "迁移、回滚、补拷或清理正在执行，请等待完成后再试。", parent=self)
             return
         if not self.result or not self.result.run_dir:
             return
@@ -2171,6 +2309,7 @@ class MigrateApp(tk.Tk):
             "source_sid": self.source.sid if self.source else "",
             "target": self.var_target.get().strip(),
             "profile_mode": self.var_mode.get(),
+            "conflict_policy": self.var_conflict_policy.get() if self.var_conflict_policy.get() in ("source", "target") else "source",
             # 硬链接勾选期间界面上的 var_backup 为 False，持久化时保留用户原本的备份偏好
             "backup": bool(getattr(self, "_backup_before_hardlink", True)) if self.var_hardlink.get() else bool(self.var_backup.get()),
             "verify": bool(self.var_verify.get()),
@@ -2230,6 +2369,11 @@ class MigrateApp(tk.Tk):
                     self._on_runner_crash(item[1])
                 elif kind == "rollback_done":
                     self._on_rollback_done(item[1])
+                elif kind == "retry_done":
+                    self._on_retry_done(item[1])
+                elif kind == "maintenance_done":
+                    if self.history_dialog and self.history_dialog.winfo_exists():
+                        self.history_dialog._on_maintenance_done(item[1])
         except queue.Empty:
             pass
         if not self._closing:
@@ -2241,6 +2385,12 @@ class MigrateApp(tk.Tk):
             return
         if self._rolling_back:
             messagebox.showwarning("回滚进行中", "回滚正在执行，请等待完成后再关闭。", parent=self)
+            return
+        if self._retrying:
+            messagebox.showwarning("补拷进行中", "补拷漏迁文件正在执行，请等待完成后再关闭。", parent=self)
+            return
+        if self._history_maint_busy():
+            messagebox.showwarning("清理进行中", "历史任务清理/诊断导出正在执行，请等待完成后再关闭。", parent=self)
             return
         self._save_settings(silent=True)
         self._closing = True
@@ -2264,8 +2414,16 @@ class HistoryDialog(tk.Toplevel):
         self.minsize(self.px(760), self.px(420))
         self.transient(app)
         self._rows: list[dict] = []
+        self._busy = False
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self._close_requested)
         self.refresh()
+
+    def _close_requested(self) -> None:
+        if self._busy:
+            messagebox.showwarning("操作进行中", "清理或诊断包导出正在执行，请等待完成后再关闭窗口。", parent=self)
+            return
+        self.destroy()
 
     def _build(self) -> None:
         tk.Label(self, text="历史任务与回滚", font=self.theme.fonts["title"], fg=C["text"], bg=C["bg"]).pack(anchor="w", padx=self.px(18), pady=(self.px(14), self.px(2)))
@@ -2285,13 +2443,24 @@ class HistoryDialog(tk.Toplevel):
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_buttons())
 
         bar = tk.Frame(self, bg=C["bg"])
-        bar.pack(fill="x", padx=self.px(18), pady=(0, self.px(14)))
+        bar.pack(fill="x", padx=self.px(18), pady=(0, self.px(6)))
         self.btn_rollback = ttk.Button(bar, text="回滚选中任务", style="Danger.TButton", command=self._rollback_selected, state="disabled")
         self.btn_rollback.pack(side="left")
         self.btn_open = ttk.Button(bar, text="打开运行目录", style="Small.TButton", command=self._open_selected, state="disabled")
         self.btn_open.pack(side="left", padx=(self.px(8), 0))
-        ttk.Button(bar, text="关闭", style="Small.TButton", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="关闭", style="Small.TButton", command=self._close_requested).pack(side="right")
         ttk.Button(bar, text="刷新", style="Small.TButton", command=self.refresh).pack(side="right", padx=(0, self.px(8)))
+
+        bar2 = tk.Frame(self, bg=C["bg"])
+        bar2.pack(fill="x", padx=self.px(18), pady=(0, self.px(14)))
+        self.btn_diag = ttk.Button(bar2, text="导出脱敏诊断包", style="Small.TButton", command=self._export_diag, state="disabled")
+        self.btn_diag.pack(side="left")
+        self.btn_clean_store = ttk.Button(bar2, text="清理暂存包(保留回滚)", style="Small.TButton", command=self._clean_store_selected, state="disabled")
+        self.btn_clean_store.pack(side="left", padx=(self.px(8), 0))
+        self.btn_clean_full = ttk.Button(bar2, text="删除选中记录(含回滚)", style="Danger.TButton", command=self._clean_full_selected, state="disabled")
+        self.btn_clean_full.pack(side="left", padx=(self.px(8), 0))
+        self.btn_clean_old = ttk.Button(bar2, text="清理30天前暂存包", style="Small.TButton", command=self._clean_old_stores)
+        self.btn_clean_old.pack(side="left", padx=(self.px(8), 0))
 
     def refresh(self) -> None:
         work_root = self.app.var_work_root.get().strip() or DEFAULT_WORK_ROOT
@@ -2323,9 +2492,161 @@ class HistoryDialog(tk.Toplevel):
 
     def _update_buttons(self) -> None:
         row = self._selected()
-        can_rb = bool(row and row.get("has_rollback") and not row.get("rolled_back") and row.get("status") != "canceled")
+        busy = bool(self._busy or self.app.running or self.app._rolling_back or self.app._retrying)
+        can_rb = bool(row and row.get("has_rollback") and not row.get("rolled_back") and row.get("status") != "canceled" and not busy)
         self.btn_rollback.configure(state="normal" if can_rb else "disabled")
         self.btn_open.configure(state="normal" if row else "disabled")
+        has_row = bool(row and not busy)
+        store_exists = bool(row and Path(row["run_dir"]).joinpath("store").is_dir())
+        self.btn_diag.configure(state="normal" if has_row else "disabled")
+        self.btn_clean_store.configure(state="normal" if (has_row and store_exists) else "disabled")
+        self.btn_clean_full.configure(state="normal" if has_row else "disabled")
+        self.btn_clean_old.configure(state="normal" if not busy else "disabled")
+
+    def _work_root(self) -> str:
+        return self.app.var_work_root.get().strip() or DEFAULT_WORK_ROOT
+
+    def _run_maint(self, kind: str, fn) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._update_buttons()
+        self.configure(cursor="watch")
+
+        def work():
+            try:
+                res = fn()
+                self.app.queue.put(("maintenance_done", {"kind": kind, "ok": True, "result": res}))
+            except Exception as exc:  # noqa: BLE001
+                self.app.queue.put(("maintenance_done", {"kind": kind, "ok": False, "error": str(exc)}))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _guard_busy(self) -> bool:
+        if self._busy or self.app.running or self.app._rolling_back or self.app._retrying:
+            messagebox.showwarning("任务进行中", "迁移、回滚、补拷或清理操作正在进行，请等待完成后再试。", parent=self)
+            return True
+        return False
+
+    def _export_diag(self) -> None:
+        if self._guard_busy():
+            return
+        row = self._selected()
+        if not row:
+            return
+        initial = f"USMTMigrate_diagnostics_{row['run_id']}.zip"
+        chosen = filedialog.asksaveasfilename(
+            parent=self, title="保存脱敏诊断包", defaultextension=".zip",
+            initialfile=initial, filetypes=[("ZIP 压缩包", "*.zip")],
+        )
+        if not chosen:
+            return
+        run_dir = row["run_dir"]
+        self._run_maint("diag", lambda: maintenance.export_diagnostics_zip(run_dir, chosen))
+
+    def _clean_store_selected(self) -> None:
+        if self._guard_busy():
+            return
+        row = self._selected()
+        if not row:
+            return
+        try:
+            summary = maintenance.run_storage_summary(self._work_root(), row["run_dir"])
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("无法读取目录", str(exc), parent=self)
+            return
+        if not summary["store_exists"]:
+            messagebox.showinfo("无需清理", "该任务当前没有暂存包目录。", parent=self)
+            return
+        if not messagebox.askyesno(
+            "清理暂存包",
+            f"将删除任务 {row['run_id']} 的 USMT 暂存包（store 目录）：\n"
+            f"{row['run_dir']}\n"
+            f"目录逻辑大小约：{winutil.human_size(summary['store_size'])}\n\n"
+            "· 回滚备份（rollback 目录）、日志和报告会完整保留，不影响后续回滚；\n"
+            "· 暂存包删除后不可用于重新 LoadState，直接删除不进回收站。\n\n是否继续？",
+            parent=self, icon="warning",
+        ):
+            return
+        run_dir = row["run_dir"]
+        wr = self._work_root()
+        self._run_maint("clean", lambda: maintenance.cleanup_run(wr, run_dir, mode="store_only"))
+
+    def _clean_full_selected(self) -> None:
+        if self._guard_busy():
+            return
+        row = self._selected()
+        if not row:
+            return
+        try:
+            summary = maintenance.run_storage_summary(self._work_root(), row["run_dir"])
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("无法读取目录", str(exc), parent=self)
+            return
+        if not messagebox.askyesno(
+            "删除历史任务记录（危险）",
+            f"将永久删除整个任务目录及其全部内容：\n{row['run_dir']}\n"
+            f"逻辑大小约：{winutil.human_size(summary['total_size'])}\n\n"
+            f"其中包含：暂存包（{winutil.human_size(summary['store_size'])}）与回滚备份（{winutil.human_size(summary['rollback_size'])}）。\n"
+            "· 删除后该任务将无法再执行一键回滚；\n"
+            "· 仅删除历史任务目录，不影响源/目标账户当前已有的文件；直接删除不进回收站。\n\n"
+            "确认删除吗？",
+            parent=self, icon="warning", default=messagebox.NO,
+        ):
+            return
+        run_dir = row["run_dir"]
+        wr = self._work_root()
+        self._run_maint("clean_full", lambda: maintenance.cleanup_run(wr, run_dir, mode="full"))
+
+    def _clean_old_stores(self) -> None:
+        if self._guard_busy():
+            return
+        wr = self._work_root()
+        try:
+            cand = maintenance.find_old_stores(wr, older_than_days=30)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("扫描失败", str(exc), parent=self)
+            return
+        if not cand["count"]:
+            messagebox.showinfo("无需清理", "没有超过 30 天且仍保留暂存包的历史任务。", parent=self)
+            return
+        if not messagebox.askyesno(
+            "清理 30 天前的暂存包",
+            f"找到 {cand['count']} 个超过 30 天的历史任务，其暂存包合计约 {winutil.human_size(cand['bytes'])}。\n\n"
+            "将仅删除这些任务的 store 暂存包目录，保留所有回滚备份、日志与报告。\n是否继续？",
+            parent=self, icon="warning",
+        ):
+            return
+        self._run_maint("clean_old", lambda: maintenance.cleanup_old_stores(wr, older_than_days=30))
+
+    def _on_maintenance_done(self, data: dict) -> None:
+        self._busy = False
+        self.configure(cursor="")
+        try:
+            self.refresh()
+        except Exception:
+            pass
+        if data.get("ok"):
+            res = data.get("result") or {}
+            kind = data.get("kind")
+            if kind == "diag":
+                messagebox.showinfo(
+                    "诊断包已导出",
+                    f"已导出 {res.get('file_count', 0)} 个脱敏文件到：\n{res.get('zip_path', '')}\n"
+                    f"压缩包大小：{winutil.human_size(res.get('size_bytes', 0))}",
+                    parent=self,
+                )
+            elif kind == "clean":
+                messagebox.showinfo("清理完成", f"暂存包已清理，释放约 {winutil.human_size(res.get('freed_bytes', 0))} 逻辑空间。", parent=self)
+            elif kind == "clean_full":
+                messagebox.showinfo("删除完成", f"历史任务目录已删除（原逻辑大小约 {winutil.human_size(res.get('freed_bytes', 0))}）。", parent=self)
+            elif kind == "clean_old":
+                msg = f"已清理 {res.get('cleaned', 0)} 个旧任务的暂存包，释放约 {winutil.human_size(res.get('freed_bytes', 0))} 逻辑空间。"
+                if res.get("errors"):
+                    msg += f"\n有 {len(res['errors'])} 个目录清理失败（可能被占用），请打开运行目录手工处理。"
+                messagebox.showinfo("批量清理完成", msg, parent=self)
+        else:
+            messagebox.showerror("操作失败", data.get("error", "未知错误"), parent=self)
 
     def _open_selected(self) -> None:
         row = self._selected()
@@ -2336,8 +2657,8 @@ class HistoryDialog(tk.Toplevel):
         row = self._selected()
         if not row:
             return
-        if self.app.running or self.app._rolling_back:
-            messagebox.showwarning("任务进行中", "迁移或回滚正在执行，请等待完成后再试。", parent=self)
+        if self.app.running or self.app._rolling_back or getattr(self.app, "_retrying", False) or self._busy:
+            messagebox.showwarning("任务进行中", "迁移、回滚、补拷或清理正在执行，请等待完成后再试。", parent=self)
             return
         if not messagebox.askyesno(
             "确认回滚",
@@ -2349,6 +2670,7 @@ class HistoryDialog(tk.Toplevel):
             return
         self.app._rolling_back = True
         self.btn_rollback.configure(state="disabled")
+        self._update_buttons()
         run_dir = Path(row["run_dir"])
         run_id = row["run_id"]
 
@@ -2439,7 +2761,8 @@ class HelpDialog(tk.Toplevel):
             "  · USMT 不迁移 Microsoft Store 应用设置、开始菜单固定布局（可用 Export-StartLayout / Import-StartLayout）、\n"
             "    本地打印机/硬件驱动、应用二进制本体；同机场景下程序本体无需迁移。\n"
             "  · 部分被占用的缓存/注册表事务文件（如 UsrClass.dat*）无法复制，会在校验中忽略。\n"
-            "  · 目标账户已有同名文件时按“源文件覆盖目标”（SourcePriority）处理：源文件覆盖目标同名文件（含目标较新的同名文件），\n"
+            "  · 同名文件冲突默认按“源优先”（SourcePriority）覆盖目标同名文件；也可在迁移选项中切换为“目标优先”（DestinationPriority），\n"
+            "    保留目标已有同名文件、仅补充缺失文件（目标原有同名文件在校验中按预期保留处理），\n"
             "    不产生 “name (1).ext” 重命名文件；启用回滚备份可还原迁移前目标配置（含被覆盖的同名文件）。\n"
         )
         text.insert("1.0", content)

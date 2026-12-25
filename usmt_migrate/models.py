@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 APP_NAME = "USMT 用户状态迁移工具"
-APP_VERSION = "2.4.11"
+APP_VERSION = "2.5.0"
 APP_URLID = "https://example.org/usmt-migrate/1.0"
 
 SCENARIO_LOCAL_TO_DOMAIN = "local-to-domain"
@@ -105,6 +105,7 @@ class MigrationOptions:
     """迁移选项。"""
 
     profile_mode: str = "standard"
+    conflict_policy: str = "source"  # source=源优先覆盖同名文件(SourcePriority)；target=目标优先保留已有同名文件(DestinationPriority)
     backup: bool = True
     verify: bool = True
     deep_verify: bool = False

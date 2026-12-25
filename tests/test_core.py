@@ -2198,5 +2198,664 @@ class TestPreparePlanMigratable(unittest.TestCase):
             self.assertEqual(req["data_size"], 5)
 
 
+class TestP0RiskScan(unittest.TestCase):
+    def _run_scan_with_fake_attrs(self, root: Path, attr_map: dict[str, int]) -> dict:
+        orig_scandir = os.scandir
+
+        class FakeStat:
+            def __init__(self, real, attrs):
+                self.st_size = real.st_size
+                self.st_mtime_ns = real.st_mtime_ns
+                self.st_file_attributes = attrs
+
+        class FakeEntry:
+            def __init__(self, entry, extra_attrs):
+                self._e = entry
+                self.name = entry.name
+                self.path = entry.path
+                self._extra = extra_attrs
+
+            def is_dir(self, follow_symlinks=False):
+                return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_symlink(self):
+                return self._e.is_symlink()
+
+            def stat(self, follow_symlinks=False):
+                st = self._e.stat(follow_symlinks=follow_symlinks)
+                base_attrs = getattr(st, "st_file_attributes", 0)
+                return FakeStat(st, base_attrs | self._extra.get(self.name, 0))
+
+        class FakeScandir:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                self._it = orig_scandir(self.path)
+                return (FakeEntry(e, attr_map) for e in self._it)
+
+            def __exit__(self, *a):
+                self._it.close()
+
+        with mock.patch.object(os, "scandir", side_effect=lambda p: FakeScandir(p)):
+            from usmt_migrate import risk_scan
+
+            return risk_scan.scan_profile_risks(root, "standard")
+
+    def test_risk_scan_detects_efs_cloud_and_excludes_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "Desktop").mkdir()
+            (root / "Documents").mkdir()
+            (root / "AppData" / "Local" / "Temp").mkdir(parents=True)
+            (root / "Desktop" / "enc.txt").write_text("a")
+            (root / "Documents" / "cloud.docx").write_text("b")
+            (root / "AppData" / "Local" / "Temp" / "tmpenc.txt").write_text("c")
+            attrs = {
+                "enc.txt": 0x2000,
+                "tmpenc.txt": 0x2000,  # Temp 目录已排除，不应计入
+                "cloud.docx": 0x00400400,
+            }
+            res = self._run_scan_with_fake_attrs(root, attrs)
+            self.assertEqual(res["efs"]["count"], 1)
+            self.assertEqual(res["efs"]["samples"], ["Desktop/enc.txt"])
+            self.assertEqual(res["cloud"]["count"], 1)
+            self.assertEqual(res["cloud"]["samples"], ["Documents/cloud.docx"])
+
+    def test_risk_scan_flags_long_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            deep = root / "Desktop"
+            deep.mkdir()
+            name = "x" * 180 + ".txt"
+            deep_dir = deep / ("d" * 60) / ("e" * 60)
+            if os.name == "nt":
+                prefix = chr(92) * 2 + "?" + chr(92)  # NT extended-length path prefix
+                os.makedirs(prefix + str(deep_dir), exist_ok=True)
+                Path(prefix + str(deep_dir / name)).write_text("z")
+            else:
+                deep_dir.mkdir(parents=True, exist_ok=True)
+                (deep_dir / name).write_text("z")
+            from usmt_migrate import risk_scan
+
+            res = risk_scan.scan_profile_risks(root, "standard")
+            self.assertGreaterEqual(res["long_paths"]["count"], 1)
+            self.assertGreater(res["long_paths"]["max_len"], 240)
+
+    def test_precheck_emits_nonblocking_risk_items(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src_p = base / "src"
+            tgt_p = base / "tgt"
+            work = base / "work"
+            src_p.mkdir()
+            tgt_p.mkdir()
+            src = AccountInfo("S-1-5-21-1-2-3-1001", "PC01", "alice", str(src_p), "local", False, 1000, 10)
+            tgt = AccountInfo("S-1-5-21-1-2-3-1002", "EXAMPLE", "bob", str(tgt_p), "domain", False, 1000, 5)
+            usmt = make_fake_usmt(base / "usmt")
+            fake_risks = {
+                "efs": {"count": 2, "bytes": 100, "samples": ["Desktop/a.docx"], "files": ["Desktop/a.docx"]},
+                "cloud": {"count": 3, "bytes": 10 * 1024 * 1024, "samples": ["Documents/c.bin"]},
+                "long_paths": {"count": 1, "over_260": 1, "max_len": 280, "samples": ["[280 字符] Desktop/" + "x" * 50]},
+            }
+            with mock.patch.object(winutil, "get_computer_name", return_value="PC01"),                  mock.patch.object(winutil, "get_join_info", return_value=(True, "EXAMPLE")),                  mock.patch.object(winutil, "resolve_target_profile", return_value=tgt),                  mock.patch.object(winutil, "list_profiles", return_value=[src, tgt]),                  mock.patch.object(winutil, "is_windows", return_value=True),                  mock.patch.object(winutil, "get_os_version", return_value=(10, 0, 26100)),                  mock.patch.object(winutil, "get_os_label", return_value="Windows 11"),                  mock.patch.object(winutil, "is_admin", return_value=True),                  mock.patch.object(winutil, "get_free_space", return_value=500 * 1024 ** 3),                  mock.patch("usmt_migrate.risk_scan.scan_profile_risks", return_value=fake_risks),                  mock.patch("usmt_migrate.risk_scan.get_defender_cfa_status", return_value={"available": True, "status": 1, "label": "启用拦截"}):
+                opts = MigrationOptions(work_root=str(work), efs_copyraw=True)
+                plan = migration.prepare_plan(SCENARIO_LOCAL_TO_DOMAIN, src, r"EXAMPLE\bob", opts, usmt, profiles=[src, tgt])
+                items = precheck.run_prechecks(plan, usmt, current_sid="S-OTHER", current_account=("PC01", "admin"), profiles=[src, tgt])
+            by_key = {i.key: i for i in items}
+            for key in ("efs_files", "cloud_placeholders", "long_paths", "defender_cfa"):
+                self.assertIn(key, by_key)
+                self.assertEqual(by_key[key].status, "warn")
+            self.assertIn(".pfx", by_key["efs_files"].fix)
+            self.assertTrue(precheck.summarize(items)["can_run"], [i.key for i in items if i.status == "error"])
+
+    def test_run_robocopy_uses_dat_s_and_fallback(self) -> None:
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            rc = 9 if len(calls) == 1 else 1
+            return SimpleNamespace(returncode=rc, stdout="err", stderr="")
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("subprocess.run", side_effect=fake_run):
+            rc = backup.run_robocopy(td, str(Path(td) / "dst"), log=lambda _m: None)
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("/COPY:DATS", calls[0])
+            self.assertIn("/COPY:DAT", calls[1])
+            self.assertNotIn("/COPY:DATS", calls[1])
+
+
+class TestRetrySkippedFiles(unittest.TestCase):
+    def test_extract_error_file_paths_filters_non_error_lines(self) -> None:
+        log_text = "\n".join([
+            '2026-12-25 10:00:00, Info [0x000001] Processed C:\\Users\\alice\\Desktop\\ok.txt',
+            '2026-12-25 10:00:01, Error [0x08000001] Unable to copy "C:\\Users\\alice\\Desktop\\my file (v2).pdf": Windows error 5',
+            '2026-12-25 10:00:02, Warning [0x08000002] Failed to apply C:\\Users\\alice\\Documents\\report.docx,',
+            '2026-12-25 10:00:03, Info [0x000000] Adding domain account DOM\\bob failed. Windows error 1332',
+        ])
+        paths = usmt_engine.extract_error_file_paths(log_text)
+        low = [p.lower() for p in paths]
+        self.assertIn('c:\\users\\alice\\desktop\\my file (v2).pdf', low)
+        self.assertIn('c:\\users\\alice\\documents\\report.docx', low)
+        self.assertFalse(any("ok.txt" in p.lower() for p in paths))
+
+    def _make_run(self, base: Path, hardlink: bool = False) -> Path:
+        src = base / "src_profile"
+        tgt = base / "tgt_profile"
+        run_dir = base / "work" / "runs" / "run-1"
+        for sub in ("Desktop", "Documents", "AppData/Local/Temp"):
+            (src / sub).mkdir(parents=True, exist_ok=True)
+            (tgt / sub).mkdir(parents=True, exist_ok=True)
+        (run_dir / "logs").mkdir(parents=True)
+        (src / "Desktop" / "missing.txt").write_text("new-content", encoding="utf-8")
+        (src / "Desktop" / "existing.txt").write_text("from-source", encoding="utf-8")
+        (tgt / "Desktop" / "existing.txt").write_text("KEEP-TARGET", encoding="utf-8")
+        (src / "AppData" / "Local" / "Temp" / "cache.bin").write_text("cache", encoding="utf-8")
+        (run_dir / "plan.json").write_text(json.dumps({
+            "run_id": "run-1",
+            "source": {"profile_path": str(src), "sid": "S-1", "qualified": "PC\\alice"},
+            "target_profile": str(tgt),
+            "target_sid": "S-2",
+            "options": {"hardlink": hardlink, "profile_mode": "standard"},
+        }, ensure_ascii=False), encoding="utf-8")
+        (run_dir / "result.json").write_text(json.dumps({
+            "verify": {"files": {"missing_critical": ["Desktop/missing.txt", "Desktop/nonexistent_on_src.txt"]}},
+        }, ensure_ascii=False), encoding="utf-8")
+        (run_dir / "report.txt").write_text("原报告\n", encoding="utf-8")
+        return run_dir
+
+    def test_retry_copies_only_missing_and_blocks_hardlink(self) -> None:
+        from usmt_migrate import retry_files
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = self._make_run(Path(td))
+            n = retry_files.missing_retryable_count(run_dir)
+            self.assertEqual(n, 1)
+            res = retry_files.retry_missing_files(run_dir)
+            self.assertEqual(res["copied_count"], 1, res)
+            self.assertEqual(res["failed_count"], 0, res)
+            tgt = Path(json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))["target_profile"])
+            self.assertEqual((tgt / "Desktop" / "missing.txt").read_text(encoding="utf-8"), "new-content")
+            self.assertEqual((tgt / "Desktop" / "existing.txt").read_text(encoding="utf-8"), "KEEP-TARGET")
+            self.assertTrue((run_dir / "retry-result.json").is_file())
+            self.assertIn("二次补拷记录", (run_dir / "report.txt").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir2 = self._make_run(Path(td), hardlink=True)
+            with self.assertRaises(migration.MigrateError):
+                retry_files.retry_missing_files(run_dir2)
+
+    def test_collect_uses_cached_skipped_and_source_files(self) -> None:
+        from usmt_migrate import retry_files
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = self._make_run(Path(td))
+            # 写入 result.json 带 skipped_files 列表（模拟 runner 收尾写入）
+            res = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+            res["skipped_files"] = ["Desktop/missing.txt"]
+            (run_dir / "result.json").write_text(json.dumps(res), encoding="utf-8")
+            cands = retry_files.collect_skipped_candidates(run_dir)
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["rel"], "Desktop/missing.txt")
+            self.assertTrue(cands[0]["src_exists"])
+            self.assertFalse(cands[0]["exists_on_target"])
+
+
+class TestMaintenanceAndDiagnostics(unittest.TestCase):
+    def _mk_task(self, base: Path, name: str, days_old: float = 0) -> Path:
+        rd = base / "work" / "runs" / name
+        (rd / "store").mkdir(parents=True)
+        (rd / "rollback").mkdir(parents=True)
+        (rd / "logs").mkdir(parents=True)
+        (rd / "store" / "data.dat").write_bytes(b"x" * 2048)
+        (rd / "rollback" / "rollback.json").write_text("{}", encoding="utf-8")
+        (rd / "report.txt").write_text("r", encoding="utf-8")
+        (rd / "result.json").write_text(json.dumps({"run_id": name, "plan": {"target_profile": "C:/Users/tgt"}}), encoding="utf-8")
+        if days_old > 0:
+            old = time.time() - days_old * 86400
+            os.utime(rd / "result.json", (old, old))
+        return rd
+
+    def test_validate_run_dir_blocks_outside_and_parent(self) -> None:
+        from usmt_migrate import maintenance
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rd = self._mk_task(base, "run-a")
+            outside = base / "outside"
+            outside.mkdir()
+            with self.assertRaises(Exception):
+                maintenance.cleanup_run(base / "work", outside, mode="full")
+            with self.assertRaises(Exception):
+                maintenance.cleanup_run(base / "work", base / "work" / "runs", mode="full")
+            with self.assertRaises(Exception):
+                maintenance.cleanup_run(base / "work", rd.parent.parent, mode="full")
+
+    def test_cleanup_store_only_keeps_rollback_and_full_removes_all(self) -> None:
+        from usmt_migrate import maintenance
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rd = self._mk_task(base, "run-a")
+            res = maintenance.cleanup_run(base / "work", rd, mode="store_only")
+            self.assertTrue(res["removed_store"])
+            self.assertFalse((rd / "store").exists())
+            self.assertTrue((rd / "rollback" / "rollback.json").is_file())
+            self.assertTrue((rd / "report.txt").is_file())
+
+            (base / "work" / "last_run.json").write_text(json.dumps({"run_dir": str(rd)}), encoding="utf-8")
+            res2 = maintenance.cleanup_run(base / "work", rd, mode="full")
+            self.assertTrue(res2["removed_full"])
+            self.assertFalse(rd.exists())
+            self.assertFalse((base / "work" / "last_run.json").exists())
+
+    def test_cleanup_old_stores_only_removes_aged_store(self) -> None:
+        from usmt_migrate import maintenance
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_rd = self._mk_task(base, "old", days_old=40)
+            new_rd = self._mk_task(base, "new", days_old=2)
+            cand = maintenance.find_old_stores(base / "work", older_than_days=30)
+            self.assertEqual(cand["count"], 1)
+            res = maintenance.cleanup_old_stores(base / "work", older_than_days=30)
+            self.assertEqual(res["cleaned"], 1)
+            self.assertFalse((old_rd / "store").exists())
+            self.assertTrue((new_rd / "store").is_dir())
+
+    def test_export_diagnostics_masks_sensitive_tokens(self) -> None:
+        import zipfile
+        from usmt_migrate import maintenance
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rd = self._mk_task(base, "diag1")
+            (rd / "logs").mkdir(exist_ok=True)
+            (rd / "plan.json").write_text(json.dumps({
+                "source": {"profile_path": "C:////Users////alice", "sid": "S-1-5-21-111222333-444555-1001", "domain": "EXAMPLE", "username": "alice"},
+                "target_profile": "C:////Users////bob",
+                "target_sid": "S-1-5-21-111222333-444555-1002",
+                "target_domain": "EXAMPLE",
+                "target_username": "bob",
+            }), encoding="utf-8")
+            (rd / "logs" / "app.log").write_text(
+                "源 C:////Users////alice 目标 EXAMPLE\\bob SID=S-1-5-21-111222333-444555-1001 域 EXAMPLE alice bob\n",
+                encoding="utf-8",
+            )
+            dest = base / "out.zip"
+            with mock.patch.object(winutil, "get_computer_name", return_value="PC-SECRET"),                  mock.patch.object(winutil, "current_user", return_value=("EXAMPLE", "admin_user")):
+                # admin_user 等也会脱敏
+                out = maintenance.export_diagnostics_zip(rd, dest)
+            self.assertTrue(out["file_count"] >= 3)
+            with zipfile.ZipFile(dest) as zf:
+                names = zf.namelist()
+                self.assertNotIn("rollback/target_profile/NTUSER.DAT", names)
+                combined = "\n".join(zf.read(n).decode("utf-8") for n in names if not n.endswith("README-脱敏说明.txt"))
+            for secret in ("EXAMPLE", "alice", "bob", "111222333", "S-1-5-21-111222333-444555"):
+                self.assertNotIn(secret.lower(), combined.lower(), secret)
+            self.assertIn("<DOMAIN>", combined)
+
+
+class TestConflictPolicy(unittest.TestCase):
+    def test_xml_uses_destination_or_source_priority(self) -> None:
+        xml_s = usmt_rules.build_custom_xml("standard", conflict_policy="source")
+        xml_t = usmt_rules.build_custom_xml("standard", conflict_policy="target")
+        self.assertIn("MigXmlHelper.SourcePriority()", xml_s)
+        self.assertNotIn("DestinationPriority", xml_s)
+        self.assertIn("MigXmlHelper.DestinationPriority()", xml_t)
+        self.assertNotIn("SourcePriority", xml_t)
+        self.assertTrue(usmt_rules.validate_xml(xml_t))
+
+    def test_verify_target_policy_keeps_preexisting_target_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tgt = Path(td)
+            (tgt / "Desktop").mkdir()
+            data = b"TARGET-ORIGINAL"
+            (tgt / "Desktop" / "a.txt").write_bytes(data)
+            snap = {"desktop/a.txt": verify.FileEntry("Desktop/a.txt", 4, 1)}  # 源为 4 字节
+            pre = {"desktop/a.txt": verify.FileEntry("Desktop/a.txt", len(data), 1)}
+            r_ok = verify.verify_files(snap, tgt, mode="standard", conflict_policy="target", target_pre_snapshot=pre)
+            self.assertEqual(r_ok["status"], "ok", r_ok)
+            self.assertEqual(r_ok["kept_target_count"], 1)
+            self.assertIn("目标优先", r_ok["summary"])
+
+            # 源优先时同样情况判失败
+            r_src = verify.verify_files(snap, tgt, mode="standard", conflict_policy="source", target_pre_snapshot=pre)
+            self.assertEqual(r_src["status"], "failed")
+            # 目标文件在迁移后被改成了第三种大小 → 不再视为保留原文件，仍报大小不一致
+            pre_wrong = {"desktop/a.txt": verify.FileEntry("Desktop/a.txt", 99, 1)}
+            r_wrong = verify.verify_files(snap, tgt, mode="standard", conflict_policy="target", target_pre_snapshot=pre_wrong)
+            self.assertEqual(r_wrong["status"], "failed")
+
+    def test_lnk_size_diff_does_not_fail_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tgt = Path(td)
+            (tgt / "Desktop").mkdir()
+            (tgt / "Desktop" / "app.lnk").write_bytes(b"rewritten-shortcut-longer")
+            snap = {"desktop/app.lnk": verify.FileEntry("Desktop/app.lnk", 5, 1)}
+            r = verify.verify_files(snap, tgt, mode="standard")
+            self.assertEqual(r["status"], "ok", r)
+            self.assertEqual(r["lnk_size_diff_count"], 1)
+
+    def test_config_and_cli_roundtrip_conflict_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "settings.json"
+            config.save_settings({"conflict_policy": "target"}, path=sp)
+            loaded = config.load_settings(path=sp)
+            self.assertEqual(loaded["conflict_policy"], "target")
+        opts = MigrationOptions.from_dict({"conflict_policy": "target"})
+        self.assertEqual(opts.conflict_policy, "target")
+
+
+class TestPostprocessP1(unittest.TestCase):
+    def test_xml_includes_env_and_keyboard_layout(self) -> None:
+        xml = usmt_rules.build_custom_xml("standard")
+        self.assertIn(r"HKCU\Environment\*", xml)
+        self.assertIn(r"HKCU\Keyboard Layout\*", xml)
+        xml_doc = usmt_rules.build_custom_xml("documents")
+        self.assertNotIn(r"HKCU\Environment\*", xml_doc)
+        usmt_rules.validate_xml(xml)
+
+    def test_shortcut_field_rewrite_and_env_normalization(self) -> None:
+        from usmt_migrate import postprocess
+
+        src_dir = chr(92).join(["", "Users", "alice"])
+        src_root = "C:" + src_dir
+        tgt_root = "C:" + src_dir.replace("alice", "bob")
+        reps = postprocess.build_path_replacements(src_root, tgt_root)
+        sep = chr(92)
+        fields = {
+            "TargetPath": tgt_root.replace("bob", "alice") + sep + "AppData" + sep + "app.exe",
+            "WorkingDirectory": src_root + sep + "Documents",
+            "Arguments": '"/arg:bobother" "' + src_root + sep + 'data.txt"',
+        }
+        out, changed = postprocess.rewrite_shortcut_fields(fields, reps)
+        self.assertTrue(changed)
+        self.assertTrue(out["TargetPath"].startswith(tgt_root + sep))
+        self.assertIn("/arg:bobother", out["Arguments"])
+        self.assertIn(tgt_root + sep + "data.txt", out["Arguments"])
+
+        v = postprocess.normalize_env_value(src_root + sep + "bin;" + r"%USERPROFILE%\local", src_root)
+        self.assertEqual(v, r"%USERPROFILE%\bin;" + r"%USERPROFILE%\local")
+        v2 = postprocess.normalize_env_value(src_root.replace(sep, "/") + "/tools", src_root)
+        self.assertEqual(v2, r"%USERPROFILE%\tools")
+
+    def test_rewrite_real_shortcut_via_com_on_windows(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows COM only")
+        from usmt_migrate import postprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            tgt_p = base / "tgt_new"
+            app_dir = tgt_p / "AppData" / "Local" / "Programs" / "TestApp"
+            sm_dir = tgt_p / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+            app_dir.mkdir(parents=True)
+            sm_dir.mkdir(parents=True)
+            lnk = sm_dir / "中文应用.lnk"
+            old_root = str(base / "old_profile")
+            target_arg = old_root + chr(92) + "app.exe"
+            workdir_old = old_root + chr(92) + "bin"
+            arg_old = old_root + chr(92) + "data.txt"
+
+            create_ps1 = base / "create.ps1"
+            create_ps1.write_text(
+                "param($Lnk, $Target, $WorkDir, $Arg)\n"
+                "$w = New-Object -ComObject WScript.Shell\n"
+                "$s = $w.CreateShortcut($Lnk)\n"
+                "$s.TargetPath = $Target\n"
+                "$s.WorkingDirectory = $WorkDir\n"
+                "$s.Arguments = ('/keep \"' + $Arg + '\"')\n"
+                "$s.Save()\n",
+                encoding="utf-8-sig",
+            )
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 str(create_ps1), str(lnk), target_arg, workdir_old, arg_old],
+                check=True, capture_output=True, timeout=30,
+            )
+            self.assertTrue(lnk.is_file())
+
+            reps = postprocess.build_path_replacements(old_root, str(tgt_p))
+            res = postprocess.rewrite_shortcuts_in_tree(tgt_p, reps)
+            self.assertEqual(res.get("updated"), 1, res)
+
+            read_ps1 = base / "read.ps1"
+            read_ps1.write_text(
+                "param($Lnk)\n"
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+                "$w = New-Object -ComObject WScript.Shell\n"
+                "$s = $w.CreateShortcut($Lnk)\n"
+                "Write-Output ($s.TargetPath + '|' + $s.WorkingDirectory + '|' + $s.Arguments)\n",
+                encoding="utf-8-sig",
+            )
+            out = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-File", str(read_ps1), str(lnk)],
+                check=True, capture_output=True, timeout=30, encoding="utf-8", errors="replace",
+            ).stdout.strip()
+            self.assertIn(str(tgt_p), out)
+            self.assertNotIn(old_root, out)
+            self.assertIn("/keep", out)
+
+
+class TestFix2412Regressions(unittest.TestCase):
+    """针对 2.4.12 审核确认的第 1~4 项缺陷的回归测试。"""
+
+    def test_target_policy_deep_verify_skips_same_size_kept_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src, tgt = base / "src", base / "tgt"
+            (src / "Desktop").mkdir(parents=True)
+            (tgt / "Desktop").mkdir(parents=True)
+            # 同大小、不同内容：目标优先策略应保留目标版本
+            (src / "Desktop" / "same.bin").write_bytes(b"SOURCE_16BYTE")
+            (tgt / "Desktop" / "same.bin").write_bytes(b"TARGET_16BYTE")
+            # 先记录迁移前目标快照（此时只有 same.bin），再写入迁移新增文件 copied.txt 到源和目标
+            pre = verify.snapshot_profile(tgt, "standard")
+            (src / "Desktop" / "copied.txt").write_bytes(b"copied-content-ok")
+            (tgt / "Desktop" / "copied.txt").write_bytes(b"copied-content-ok")
+            snap = verify.snapshot_profile(src, "standard")
+            vf = verify.verify_files(
+                snap, tgt, mode="standard", conflict_policy="target", target_pre_snapshot=pre
+            )
+            self.assertEqual(vf["status"], "ok", vf)
+            self.assertEqual(vf["kept_target_count"], 1, vf)
+            self.assertIn("目标优先", vf["summary"])
+            self.assertNotIn("全部一致", vf["summary"])
+
+            deep = verify.verify_files_deep(
+                snap, src, tgt,
+                conflict_policy="target", target_pre_snapshot=pre,
+            )
+            self.assertEqual(deep["mismatch_critical_count"], 0, deep)
+            self.assertEqual(deep["checked"], 1, deep)
+
+            # 走完整 _verify 编排：不应被深度校验改写为 failed
+            src_info = AccountInfo(username="alice", domain="PC", sid="S-1", profile_path=str(src))
+            plan = MigrationPlan(
+                run_id="r-deep", created_at="2026-12-25 15:00:00",
+                scenario=SCENARIO_LOCAL_TO_DOMAIN, source=src_info,
+                target_account="DOM\\bob", target_domain="DOM", target_username="bob",
+                target_profile=str(tgt), target_profile_exists=True,
+                options=MigrationOptions(conflict_policy="target", deep_verify=True, keep_store=True),
+                run_dir=str(base / "run"), store_dir=str(base / "run" / "store"),
+            )
+            runner = migration.MigrationRunner(plan, None, skip_precheck=True)
+            runner.snapshot = snap
+            runner.target_pre_snapshot = pre
+            with mock.patch.object(runner, "_stage_begin"), \
+                 mock.patch.object(runner, "_stage_finish"), \
+                 mock.patch.object(runner, "_progress"), \
+                 mock.patch.object(verify, "verify_registry", return_value={"status": "ok", "summary": "ok"}):
+                runner._verify()
+            self.assertEqual(runner.verify_result["files"]["status"], "ok", runner.verify_result["files"])
+
+    def test_postprocess_prefix_does_not_match_similar_profile_dirs(self) -> None:
+        from usmt_migrate import postprocess
+
+        bs = chr(92)
+        src_root = "C:" + bs + "Users" + bs + "zhangsan"
+        tgt_root = "C:" + bs + "Users" + bs + "newuser"
+        reps = postprocess.build_path_replacements(src_root, tgt_root)
+        sibling = src_root + ".EXAMPLE" + bs + "Desktop" + bs + "a.lnk"
+        real_src = src_root + bs + "Desktop" + bs + "a.lnk"
+        out, changed = postprocess.rewrite_shortcut_fields({"TargetPath": sibling}, reps)
+        self.assertFalse(changed)
+        self.assertEqual(out["TargetPath"], sibling)
+        out2, changed2 = postprocess.rewrite_shortcut_fields({"TargetPath": real_src}, reps)
+        self.assertTrue(changed2)
+        self.assertEqual(out2["TargetPath"], tgt_root + bs + "Desktop" + bs + "a.lnk")
+        env_in = src_root + bs + "bin;" + src_root + ".old" + bs + "bin"
+        env_expect = "%USERPROFILE%" + bs + "bin;" + src_root + ".old" + bs + "bin"
+        self.assertEqual(postprocess.normalize_env_value(env_in, src_root), env_expect)
+
+    def test_postprocess_powershell_boundary_com(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows COM only")
+        from usmt_migrate import postprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            tgt_p = base / "tgt"
+            sm_dir = tgt_p / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu"
+            sm_dir.mkdir(parents=True)
+            bs = chr(92)
+            old_root = str(base / "alice")
+            lnk_ok, lnk_sib = sm_dir / "ok.lnk", sm_dir / "sibling.lnk"
+            create_ps1 = base / "create2.ps1"
+            create_ps1.write_text(
+                "param($A, $B, $T1, $T2)\n"
+                "$w = New-Object -ComObject WScript.Shell\n"
+                "$s1 = $w.CreateShortcut($A); $s1.TargetPath = $T1; $s1.Save()\n"
+                "$s2 = $w.CreateShortcut($B); $s2.TargetPath = $T2; $s2.Save()\n",
+                encoding="utf-8-sig",
+            )
+            t1 = old_root + bs + "app.exe"
+            t2 = old_root + ".old" + bs + "app.exe"
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 str(create_ps1), str(lnk_ok), str(lnk_sib), t1, t2],
+                check=True, capture_output=True, timeout=30,
+            )
+            reps = postprocess.build_path_replacements(old_root, str(tgt_p))
+            res = postprocess.rewrite_shortcuts_in_tree(tgt_p, reps)
+            self.assertEqual(res.get("updated"), 1, res)
+            self.assertEqual(res.get("errors"), [], res)
+
+            read_ps1 = base / "read2.ps1"
+            read_ps1.write_text(
+                "param($A, $B)\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+                "$w = New-Object -ComObject WScript.Shell\n"
+                "Write-Output (($w.CreateShortcut($A)).TargetPath)\n"
+                "Write-Output (($w.CreateShortcut($B)).TargetPath)\n",
+                encoding="utf-8-sig",
+            )
+            lines = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-File", str(read_ps1), str(lnk_ok), str(lnk_sib)],
+                check=True, capture_output=True, timeout=30, encoding="utf-8", errors="replace",
+            ).stdout.splitlines()
+            self.assertIn(str(tgt_p), lines[0])
+            self.assertEqual(lines[1].strip(), t2)
+
+    def test_finalize_skipped_files_uses_memory_verify_before_result_json(self) -> None:
+        from usmt_migrate import retry_files
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src, tgt, rd = base / "src", base / "tgt", base / "run"
+            (src / "Desktop").mkdir(parents=True)
+            (tgt / "Desktop").mkdir(parents=True)
+            rd.mkdir()
+            (src / "Desktop" / "silent_missing.txt").write_text("payload", encoding="utf-8")
+            (rd / "plan.json").write_text(json.dumps({
+                "run_id": "r-fin",
+                "source": {"profile_path": str(src)},
+                "target_profile": str(tgt),
+                "options": {"profile_mode": "standard"},
+            }), encoding="utf-8")
+            self.assertFalse((rd / "result.json").exists())
+
+            src_info = AccountInfo(username="alice", domain="PC", sid="S-1", profile_path=str(src))
+            plan = MigrationPlan(
+                run_id="r-fin", created_at="2026-12-25 15:00:00",
+                scenario=SCENARIO_LOCAL_TO_DOMAIN, source=src_info,
+                target_account="DOM\\bob", target_domain="DOM", target_username="bob",
+                target_profile=str(tgt), target_profile_exists=True,
+                options=MigrationOptions(keep_store=True),
+                run_dir=str(rd), store_dir=str(rd / "store"),
+            )
+            runner = migration.MigrationRunner(plan, None, skip_precheck=True)
+            runner.verify_result = {
+                "files": {
+                    "status": "failed", "missing_critical": ["Desktop/silent_missing.txt"],
+                    "missing_appdata": [], "mismatch_critical": [], "mismatch_appdata": [],
+                    "missing_critical_count": 1,
+                },
+                "registry": {"status": "ok"},
+            }
+            with mock.patch.object(runner, "_stage_begin"), \
+                 mock.patch.object(runner, "_stage_finish"), \
+                 mock.patch.object(runner, "_log"):
+                job = migration.JobResult(run_id=plan.run_id, run_dir=str(rd))
+                runner._finalize(job)
+            self.assertEqual(job.skipped_files, ["Desktop/silent_missing.txt"])
+            (rd / "result.json").write_text(json.dumps(job.to_dict()), encoding="utf-8")
+            res = retry_files.retry_missing_files(rd)
+            self.assertEqual(res["copied_count"], 1, res)
+            self.assertEqual((tgt / "Desktop" / "silent_missing.txt").read_text(encoding="utf-8"), "payload")
+
+    def test_retry_exclusive_no_overwrite_and_partial_cleanup(self) -> None:
+        from usmt_migrate import retry_files
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src, dst = base / "src.txt", base / "dst.txt"
+            src.write_bytes(b"SOURCE-DATA-LONG")
+            dst.write_bytes(b"TARGET-KEEP")
+            self.assertFalse(retry_files._copy_exclusive(src, dst))
+            self.assertEqual(dst.read_bytes(), b"TARGET-KEEP")
+
+            # 写入一半抛异常时必须清理本次创建的不完整目标文件
+            real_copy = retry_files.shutil.copyfileobj
+
+            def fail_after_partial(fin, fout, *a, **kw):
+                fout.write(b"HALF")
+                fout.flush()
+                raise OSError("simulated disk full")
+
+            missing_dst = base / "sub" / "partial.txt"
+            with mock.patch.object(retry_files.shutil, "copyfileobj", side_effect=fail_after_partial):
+                with self.assertRaises(OSError):
+                    retry_files._copy_exclusive(src, missing_dst)
+            self.assertFalse(missing_dst.exists())
+            retry_files.shutil.copyfileobj  # restore done by context manager
+
+            # 模拟扫描之后目标被外部写入同名文件：补拷不得覆盖
+            run_dir = base / "run"
+            (run_dir / "logs").mkdir(parents=True)
+            tgt = base / "tgt"
+            tgt.mkdir()
+            sdir = base / "prof_src" / "Desktop"
+            sdir.mkdir(parents=True)
+            (sdir / "race.txt").write_text("FROM-SOURCE", encoding="utf-8")
+            rel_dst = tgt / "Desktop" / "race.txt"
+            cand = [{"rel": "Desktop/race.txt", "src": str(sdir / "race.txt"), "dst": str(rel_dst), "src_exists": True, "exists_on_target": False}]
+            (run_dir / "plan.json").write_text(json.dumps({
+                "run_id": "race", "source": {"profile_path": str(base / "prof_src")},
+                "target_profile": str(tgt), "options": {},
+            }), encoding="utf-8")
+
+            orig_copy = retry_files._copy_exclusive
+
+            def race_copy(s, d):
+                d.parent.mkdir(parents=True, exist_ok=True)
+                d.write_text("RACE-CREATED", encoding="utf-8")
+                return orig_copy(s, d)
+
+            with mock.patch.object(retry_files, "collect_skipped_candidates", return_value=cand), \
+                 mock.patch.object(retry_files, "_copy_exclusive", side_effect=race_copy):
+                res = retry_files.retry_missing_files(run_dir)
+            self.assertEqual(res["copied_count"], 0, res)
+            self.assertEqual(res["skipped_count"], 1, res)
+            self.assertEqual(rel_dst.read_text(encoding="utf-8"), "RACE-CREATED")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

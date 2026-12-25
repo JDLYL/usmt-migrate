@@ -38,30 +38,47 @@ def run_robocopy(
     mirror: bool = False,
     timeout: int = 3600,
     exclude_dirs: Iterable[str] = (),
+    with_acl: bool = True,
+    log: LogFn = None,
 ) -> int:
-    """调用 robocopy 复制目录（保留数据/属性/时间戳，跳过联接点）。
+    """调用 robocopy 复制目录（保留数据/属性/时间戳，默认同时保留文件安全权限 ACL，跳过联接点）。
 
     返回 robocopy 退出码（0-7 视为成功）。``exclude_dirs`` 中的目录不复制也不处理。
+    ``with_acl=True`` 时使用 ``/COPY:DATS`` 保留文件自定义 NTFS 权限，避免回滚后被覆盖/还原文件的
+    ACL 退化为目录继承权限；若文件系统不支持或特权不足导致 ACL 复制失败，自动降级 ``/COPY:DAT``
+    重试一次并写告警日志。目录 ACL 保持 ``/DCOPY:DAT``（继承目标目录权限），避免根目录 ACL 替换引发访问异常。
     """
+    if os.name == "nt":
+        winutil.enable_privilege("SeBackupPrivilege")
+        winutil.enable_privilege("SeRestorePrivilege")
     src_p, dst_p = str(src), str(dst)
     Path(dst_p).mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "robocopy", src_p, dst_p,
-        "/MIR" if mirror else "/E",
-        # /IM：同大小且同时间戳但内容被覆盖的文件（如源文件覆盖冲突后回滚）也必须复制。
-        # 仅 /IT（tweaked）或 /IS（same）在实测中仍会跳过（复制=0 跳过=1）。
-        "/COPY:DAT", "/DCOPY:DAT", "/IT", "/IM", "/XJ",
-        "/R:1", "/W:1", "/MT:8", "/NFL", "/NDL", "/NP", "/NJH", "/NJS",
-    ]
     excluded = [str(d) for d in (exclude_dirs or ()) if d]
-    if excluded:
-        cmd.append("/XD")
-        cmd.extend(excluded)
     creationflags = winutil.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = subprocess.run(
-        cmd, capture_output=True, creationflags=creationflags, timeout=timeout,
-        encoding="mbcs" if os.name == "nt" else "utf-8", errors="replace",
-    )
+
+    def _run(copy_flag: str) -> subprocess.CompletedProcess:
+        cmd = [
+            "robocopy", src_p, dst_p,
+            "/MIR" if mirror else "/E",
+            # /IM：同大小且同时间戳但内容被覆盖的文件（如源文件覆盖冲突后回滚）也必须复制。
+            # 仅 /IT（tweaked）或 /IS（same）在实测中仍会跳过（复制=0 跳过=1）。
+            # /IS：ACL 复制时确保已存在的目标文件安全描述符也会被同步（即使文件内容未变）。
+            copy_flag, "/DCOPY:DAT", "/IT", "/IM", "/IS", "/XJ",
+            "/R:1", "/W:1", "/MT:8", "/NFL", "/NDL", "/NP", "/NJH", "/NJS",
+        ]
+        if excluded:
+            cmd.append("/XD")
+            cmd.extend(excluded)
+        return subprocess.run(
+            cmd, capture_output=True, creationflags=creationflags, timeout=timeout,
+            encoding="mbcs" if os.name == "nt" else "utf-8", errors="replace",
+        )
+
+    use_acl = bool(with_acl and os.name == "nt")
+    proc = _run("/COPY:DATS" if use_acl else "/COPY:DAT")
+    if use_acl and proc.returncode >= 8:
+        _log(log, f"[警告] 保留 ACL 的 robocopy 复制失败（退出码 {proc.returncode}），自动降级为 /COPY:DAT 重试")
+        proc = _run("/COPY:DAT")
     if proc.returncode >= 8:
         detail = (proc.stdout or "")[-1500:] + (proc.stderr or "")[-500:]
         raise BackupError(f"robocopy 失败（退出码 {proc.returncode}）：{detail.strip()}")
@@ -135,8 +152,9 @@ def create_rollback_point(
         for skipped in exclude_dirs:
             if Path(skipped).is_dir():
                 _log(log, f"回滚备份跳过系统应用别名目录（reparse point，系统可重建）：{skipped}")
-        rc = run_robocopy(target_path, backup_dir, exclude_dirs=exclude_dirs)
+        rc = run_robocopy(target_path, backup_dir, exclude_dirs=exclude_dirs, log=log)
         record["target_profile_backup"] = "target_profile"
+        record["acl_copied"] = True
         _log(log, f"目标配置文件备份完成（robocopy 退出码 {rc}）")
     else:
         _log(log, "目标配置文件当前不存在，无需备份目标内容")
@@ -243,6 +261,7 @@ def rollback_run(
                     target_path,
                     mirror=True,
                     exclude_dirs=[str(Path(target_path) / rel) for rel in _SKIP_BACKUP_DIRS],
+                    log=log,
                 )
             finally:
                 restore_error: Optional[OSError] = None

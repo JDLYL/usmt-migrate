@@ -121,6 +121,12 @@ def main() -> int:
         assert app.var_backup.get() is True and app.cb_backup.enabled
         checks += 6
 
+        # 同名冲突策略下拉选择
+        app._set_conflict_policy("target")
+        assert app.var_conflict_policy.get() == "target" and app._collect_options().conflict_policy == "target"
+        app._set_conflict_policy("source")
+        checks += 1
+
         # 执行页前置检查
         app._go_step(3)
         pump(app, 2.0)
@@ -136,6 +142,9 @@ def main() -> int:
         app._open_history()
         pump(app, 0.4)
         assert app.history_dialog is not None and app.history_dialog.winfo_exists()
+        assert app.history_dialog.btn_diag is not None and app.history_dialog.btn_clean_store is not None
+        assert app.history_dialog.btn_clean_full is not None
+        checks += 1
         app.history_dialog.destroy()
         checks += 1
 
@@ -151,6 +160,41 @@ def main() -> int:
         assert app.result is not None and app.result_card.winfo_ismapped()
         assert "迁移完成" in app.lbl_result_title.cget("text")
         checks += 2
+
+        # 补拷/历史清理期间的并发互斥保护（2.4.12 审核第 4 项）
+        from unittest import mock
+        from usmt_migrate import gui as gui_mod
+
+        app._retrying = True
+        app._update_footer()
+        with mock.patch.object(gui_mod.messagebox, "askyesno", return_value=True) as ask_mock, \
+             mock.patch.object(gui_mod.messagebox, "showwarning"):
+            app._start_migration()
+            assert not app.running and ask_mock.call_count == 0
+            app._on_close()
+            assert app.winfo_exists()
+            app._rollback_last_result()
+        assert str(app.btn_exit["state"]) == "disabled"
+        app._retrying = False
+        app._update_footer()
+        assert str(app.btn_exit["state"]) == "normal"
+        checks += 5
+
+        app.history_dialog = None
+        app._open_history()
+        pump(app, 0.2)
+        hd = app.history_dialog
+        hd._busy = True
+        with mock.patch.object(gui_mod.messagebox, "showwarning"):
+            hd._close_requested()
+            assert hd.winfo_exists()
+            app._start_migration()
+        assert not app.running and hd._busy
+        hd._busy = False
+        hd._close_requested()
+        assert not hd.winfo_exists()
+        app.history_dialog = None
+        checks += 3
 
         # 关闭保护：不运行时应能保存设置
         app._save_settings(silent=True)

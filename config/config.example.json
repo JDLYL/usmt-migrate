@@ -3,6 +3,7 @@
   "source_sid": "",
   "target": "EXAMPLE\\zhangsan",
   "profile_mode": "standard",
+  "conflict_policy": "source",
   "backup": true,
   "verify": true,
   "deep_verify": false,

@@ -259,12 +259,23 @@ def _sha256(path: str | Path) -> str:
     return h.hexdigest()
 
 
+def _kept_target_map(
+    target_pre_snapshot: Optional[dict[str, FileEntry]],
+    conflict_policy: str,
+) -> dict[str, FileEntry]:
+    if conflict_policy != "target" or not target_pre_snapshot:
+        return {}
+    return {e.rel.lower(): e for e in target_pre_snapshot.values()}
+
+
 def verify_files(
     snapshot: dict[str, FileEntry],
     target_root: str | Path,
     *,
     mode: str = "standard",
     deep: bool = False,
+    conflict_policy: str = "source",
+    target_pre_snapshot: Optional[dict[str, FileEntry]] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict:
@@ -292,6 +303,10 @@ def verify_files(
     hash_mismatch: list[str] = []
     hash_checked = 0
     max_list = 120
+    kept_target_count = 0
+    kept_target: list[str] = []
+    lnk_diff_count = 0
+    pre_map: dict[str, FileEntry] = _kept_target_map(target_pre_snapshot, conflict_policy)
 
     def _append(bucket: list[str], item: str) -> None:
         if len(bucket) < max_list:
@@ -313,15 +328,25 @@ def verify_files(
         if st is None:
             (missing_critical if critical else missing_appdata).append(entry.rel)
             continue
+        # 目标优先策略：迁移前就存在、且当前大小仍等于迁移前大小的文件均视为“保留目标版本”。
+        # 必须在源/目标大小比较之前判断，否则同大小不同内容的保留文件会被漏记并在深度校验中误判哈希不一致。
+        pre = pre_map.get(entry.rel.lower())
+        if conflict_policy == "target" and pre is not None and st.st_size == pre.size:
+            kept_target_count += 1
+            _append(kept_target, entry.rel)
+            continue
         if st.st_size != entry.size:
-            if critical:
-                if usmt_rules.is_regenerated_shell_link(entry.rel):
-                    _append(
-                        mismatch_regenerated,
-                        f"{entry.rel}（源 {entry.size} 字节，目标 {st.st_size} 字节）",
-                    )
-                else:
-                    _append(mismatch_critical, entry.rel)
+            if critical and usmt_rules.is_regenerated_shell_link(entry.rel):
+                # Links\Desktop.lnk / Downloads.lnk 属目标账户自身生成的快捷方式：保留原行为（非阻塞 warn）
+                _append(
+                    mismatch_regenerated,
+                    f"{entry.rel}（源 {entry.size} 字节，目标 {st.st_size} 字节）",
+                )
+            elif entry.rel.lower().endswith(".lnk"):
+                # 普通快捷方式（桌面/开始菜单等）在迁移后会被重写为指向目标账户路径，大小变化属正常，只校验存在性
+                lnk_diff_count += 1
+            elif critical:
+                _append(mismatch_critical, entry.rel)
             else:
                 _append(mismatch_appdata, entry.rel)
             continue
@@ -344,7 +369,10 @@ def verify_files(
         passed = True
 
     if status == "ok":
-        summary = f"全部一致：{total} 个文件全部存在于目标配置文件且大小一致"
+        if kept_target_count:
+            summary = f"按目标优先策略校验通过：{matched} 个文件与源一致，{kept_target_count} 个同名文件保留目标原有版本"
+        else:
+            summary = f"全部一致：{total} 个文件全部存在于目标配置文件且大小一致"
     elif status == "warn":
         parts = [f"基本通过：{matched}/{total} 个文件一致"]
         if regen_note:
@@ -362,12 +390,19 @@ def verify_files(
         )
         if regen_note:
             summary += f"；另有 {regen_note}（非阻塞）"
+    if kept_target_count and status != "ok":
+        summary += f"；{kept_target_count} 个同名文件按目标优先策略保留目标原有版本（预期）"
+    if lnk_diff_count:
+        summary += f"；{lnk_diff_count} 个快捷方式因路径重写/系统生成仅校验存在性（正常）"
 
     return {
         "status": status,
         "passed": passed,
         "total": total,
         "matched": matched,
+        "kept_target_count": kept_target_count,
+        "kept_target": kept_target,
+        "lnk_size_diff_count": lnk_diff_count,
         "missing_critical_count": len(missing_critical),
         "missing_appdata_count": len(missing_appdata),
         "mismatch_critical_count": len(mismatch_critical),
@@ -393,8 +428,14 @@ def verify_files_deep(
     cancel_event: Optional[threading.Event] = None,
     max_files: int = 3000,
     max_size: int = 8 * 1024 * 1024,
+    conflict_policy: str = "source",
+    target_pre_snapshot: Optional[dict[str, FileEntry]] = None,
 ) -> dict:
-    """对快照中已存在于目标、大小一致且不超过限制的文件做 SHA-256 抽样比对。"""
+    """对快照中已存在于目标、大小一致且不超过限制的文件做 SHA-256 抽样比对。
+
+    ``conflict_policy="target"`` 时，按迁移前目标快照识别出的“保留目标原有版本”文件跳过哈希比对，
+    避免与 ``verify_files`` 的 DestinationPriority 语义冲突。
+    """
     source = Path(source_root)
     target = Path(target_root)
     try:
@@ -405,6 +446,7 @@ def verify_files_deep(
         dst_redirects = usmt_rules.redirected_known_folders(target)
     except Exception:
         dst_redirects = {}
+    pre_map = _kept_target_map(target_pre_snapshot, conflict_policy)
     checked = 0
     mismatched: list[str] = []
     mismatched_critical: list[str] = []
@@ -417,8 +459,8 @@ def verify_files_deep(
             break
         if on_progress and idx % 200 == 0:
             on_progress(idx, total)
-        if usmt_rules.is_regenerated_shell_link(entry.rel):
-            continue  # 系统生成的 Links 快捷方式允许与目标账户版本不同
+        if entry.rel.lower().endswith(".lnk"):
+            continue  # 快捷方式会被重写为目标账户路径或由系统生成，内容哈希不做一致性要求
         src_file = next(
             (p for p in _path_candidates(source, src_redirects, entry.rel) if p.is_file()),
             source / entry.rel,
@@ -430,6 +472,9 @@ def verify_files_deep(
         try:
             if dst_file is None or dst_file.stat().st_size != entry.size:
                 continue
+            pre = pre_map.get(entry.rel.lower())
+            if conflict_policy == "target" and pre is not None and dst_file.stat().st_size == pre.size:
+                continue  # 预期保留的目标原有同名文件，不要求与源哈希一致
             checked += 1
             if _sha256(src_file) != _sha256(dst_file):
                 mismatched.append(entry.rel)

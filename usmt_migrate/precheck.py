@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from . import usmt_engine, winutil
+from . import risk_scan, usmt_engine, winutil
 from .models import (
     CheckItem,
     MigrationPlan,
@@ -491,7 +491,15 @@ def run_prechecks(
 
     # 11. 目标已有数据提示
     if plan.target_profile_exists and (plan.target_profile_size or 0) > 20 * 1024 * 1024:
-        if plan.options.backup:
+        if getattr(plan.options, "conflict_policy", "source") == "target":
+            items.append(
+                CheckItem(
+                    "target_existing", "目标已有数据", "info",
+                    f"目标配置文件已有 {winutil.human_size(plan.target_profile_size)} 数据；当前为“目标优先”策略，目标已有同名文件将保留不被覆盖",
+                    "源账户仅补充目标缺失的文件、合并新增子目录与文件；若希望源同名文件覆盖目标版本，请将同名文件冲突策略改为“源优先”",
+                )
+            )
+        elif plan.options.backup:
             items.append(
                 CheckItem(
                     "target_existing", "目标已有数据", "warn",
@@ -631,7 +639,66 @@ def run_prechecks(
                 )
             )
 
-    # 14. 运行目录
+    # 14. 源文件特殊风险（EFS / 云盘按需占位 / 超长路径）与 Defender CFA 状态
+    if src_path and Path(src_path).is_dir():
+        try:
+            risks = risk_scan.scan_profile_risks(
+                src_path, plan.options.profile_mode, extra_excludes=plan.options.extra_excludes
+            )
+        except Exception as exc:  # noqa: BLE001
+            risks = None
+            items.append(CheckItem("file_risk_scan", "特殊文件扫描", "info", f"扫描未完成（不影响迁移）：{exc}"))
+        if risks is not None:
+            efs = risks["efs"]
+            if efs["count"]:
+                sample_txt = "；".join(efs["samples"][:4])
+                if plan.options.efs_copyraw:
+                    items.append(CheckItem(
+                        "efs_files", "EFS 加密文件", "warn",
+                        f"迁移范围内有 {efs['count']} 个 EFS 加密文件（约 {winutil.human_size(efs['bytes'])}），"
+                        f"当前按密文原样复制（/efs:copyraw）。示例：{sample_txt}",
+                        "EFS 证书与源账户私钥绑定，原样复制后目标账户无法直接打开！请在源账户中先导出 EFS 证书（.pfx，含私钥）"
+                        "并在目标账户登录后导入；或在源账户中先解密这些文件再迁移。完整清单见迁移报告",
+                    ))
+                else:
+                    items.append(CheckItem(
+                        "efs_files", "EFS 加密文件", "warn",
+                        f"迁移范围内有 {efs['count']} 个 EFS 加密文件，当前设置将跳过（/efs:skip），这些文件不会被迁移！示例：{sample_txt}",
+                        "如需要这些文件，请勾选“EFS 加密文件按原始加密复制”并准备目标侧证书导入，或在源账户先解密后迁移",
+                    ))
+
+            cloud = risks["cloud"]
+            if cloud["count"]:
+                sample_txt = "；".join(cloud["samples"][:3])
+                items.append(CheckItem(
+                    "cloud_placeholders", "云盘按需占位文件", "warn",
+                    f"有 {cloud['count']} 个云盘（OneDrive 等）“仅在线”占位文件（逻辑大小约 {winutil.human_size(cloud['bytes'])}）尚未下载到本地。示例：{sample_txt}",
+                    "采集时读取这些文件会触发云端下载（耗时与流量增加），或被 USMT 跳过；建议先在源账户将其设为“始终保留在此设备上”并确认下载完成后再迁移",
+                ))
+
+            lp = risks["long_paths"]
+            if lp["count"]:
+                sample_txt = "；".join(lp["samples"][:3])
+                items.append(CheckItem(
+                    "long_paths", "超长文件路径", "warn",
+                    f"有 {lp['count']} 个迁移范围内文件的完整路径超过 {risk_scan.LONG_PATH_WARN_LEN} 字符"
+                    f"（其中 {lp['over_260']} 个超过 {risk_scan.LONG_PATH_HARD_LEN} 字符，最长 {lp['max_len']} 字符）。示例：{sample_txt}",
+                    "路径过长易导致 USMT 读取/写入失败并静默跳过（/c），建议迁移前缩短深层文件夹层级或文件名",
+                ))
+
+    cfa = risk_scan.get_defender_cfa_status()
+    if cfa.get("available") and cfa.get("status") == 1:
+        items.append(CheckItem(
+            "defender_cfa", "受控文件夹访问 (CFA)", "warn",
+            "Windows Defender「受控文件夹访问」当前处于开启拦截状态，LoadState 写入桌面/文档等受保护文件夹可能被拦截或大幅拖慢",
+            "建议在 Windows 安全中心临时关闭“受控文件夹访问”（迁移完成后恢复），或将 scanstate.exe / loadstate.exe 加入允许的应用；本工具不会自动修改安全设置",
+        ))
+    elif cfa.get("available") and cfa.get("status") == 2:
+        items.append(CheckItem("defender_cfa", "受控文件夹访问 (CFA)", "info", "CFA 处于“仅审核”模式（只记录日志，不拦截写入）"))
+    elif cfa.get("available"):
+        items.append(CheckItem("defender_cfa", "受控文件夹访问 (CFA)", "ok", "CFA 当前关闭（状态正常）"))
+
+    # 15. 运行目录
     if plan.run_dir and Path(plan.run_dir).exists():
         items.append(CheckItem("run_dir", "运行目录", "error", f"运行目录已存在：{plan.run_dir}", "请重新生成任务或更换工作目录"))
     else:

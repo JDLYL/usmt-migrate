@@ -222,6 +222,7 @@ def build_custom_xml(
     mode: str = "standard",
     extra_excludes: Iterable[str] = (),
     legacy_redirect_dirs: Iterable[str] = (),
+    conflict_policy: str = "source",
 ) -> str:
     """生成自定义迁移规则 XML 文本。
 
@@ -229,9 +230,12 @@ def build_custom_xml(
     源账户把桌面/文档重定向到其他磁盘后，原默认目录（``%CSIDL_PROFILE%\\Desktop``）中可能残留
     历史文件；这些目录默认不在 ``%CSIDL_DESKTOP%`` 的解析范围内，需额外加入包含/合并规则，
     迁移到目标账户对应默认目录，避免源配置文件删除后遗留文件丢失。
+    ``conflict_policy``：``source``（源优先，同名文件覆盖目标）或 ``target``（目标优先，保留目标已有同名文件）。
     """
     if mode not in PROFILE_MODES:
         raise ValueError(f"未知迁移模式：{mode}")
+    if conflict_policy not in ("source", "target"):
+        conflict_policy = "source"
 
     user_includes: list[str] = list(_USER_DATA_INCLUDES)
     for canonical in legacy_redirect_dirs or ():
@@ -250,8 +254,9 @@ def build_custom_xml(
     if mode != "documents":
         include_lines.extend(_file_pattern(p) for p in _APPDATA_INCLUDES)
         merge_paths.extend(_APPDATA_INCLUDES)
-    # 同名文件冲突策略：源文件覆盖目标配置文件中的同名文件（SourcePriority）。
+    # 同名文件冲突策略：默认源优先（SourcePriority），可选目标优先（DestinationPriority）。
     # 不设置时 USMT 默认把源文件改名为 "name (1).ext"，与“无损切换账户”预期及原名校验冲突。
+    merge_helper = "MigXmlHelper.SourcePriority()" if conflict_policy == "source" else "MigXmlHelper.DestinationPriority()"
     merge_lines = [_file_pattern(p) for p in merge_paths]
     merge_lines.extend(_file_pattern(p, f) for p, f in merge_filters)
 
@@ -293,8 +298,8 @@ def build_custom_xml(
         *include_lines,
         "          </objectSet>",
         "        </include>",
-        # 冲突时源优先（覆盖目标同名文件）；已排除的文件不会进入合并阶段
-        '        <merge script="MigXmlHelper.SourcePriority()">',
+        # 冲突合并策略（源优先覆盖 / 目标优先保留）；已排除的文件不会进入合并阶段
+        f'        <merge script="{merge_helper}">',
         "          <objectSet>",
         *merge_lines,
         "          </objectSet>",
@@ -324,6 +329,8 @@ def build_custom_xml(
                 "        <include>",
                 "          <objectSet>",
                 _registry_pattern(),
+                "            <pattern type=\"Registry\">HKCU\\Environment\\* [*]</pattern>",
+                "            <pattern type=\"Registry\">HKCU\\Keyboard Layout\\* [*]</pattern>",
                 "          </objectSet>",
                 "        </include>",
                 "      </rules>",
@@ -346,9 +353,10 @@ def write_custom_xml(
     mode: str = "standard",
     extra_excludes: Iterable[str] = (),
     legacy_redirect_dirs: Iterable[str] = (),
+    conflict_policy: str = "source",
 ) -> Path:
     """把自定义规则写入运行目录的 rules/ 下，返回文件路径。"""
-    text = build_custom_xml(mode, extra_excludes, legacy_redirect_dirs)
+    text = build_custom_xml(mode, extra_excludes, legacy_redirect_dirs, conflict_policy=conflict_policy)
     validate_xml(text)
     rules_dir = Path(rules_dir)
     rules_dir.mkdir(parents=True, exist_ok=True)
