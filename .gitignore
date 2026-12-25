@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+build_pkg/
+dist/
+*.spec
+.workbuddy/
+output/
+docs/
+config/settings.json
+*.zip
+.venv/
+venv/

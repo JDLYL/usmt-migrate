@@ -1,0 +1,14 @@
+{
+  "scenario": "local-to-domain",
+  "source_sid": "",
+  "target": "EXAMPLE\\zhangsan",
+  "profile_mode": "standard",
+  "backup": true,
+  "verify": true,
+  "deep_verify": false,
+  "hardlink": false,
+  "efs_copyraw": true,
+  "keep_store": true,
+  "work_root": "C:\\ProgramData\\USMTMigrate",
+  "usmt_path": ""
+}
