@@ -1,5 +1,7 @@
 # USMT 用户状态迁移工具
 
+警告：仅供测试使用！
+
 基于 Microsoft USMT（ScanState / LoadState）的 Windows **同机用户配置文件无损迁移**工具，图形界面 + 命令行双入口。
 
 核心场景：
